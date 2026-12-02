@@ -8,7 +8,6 @@ the Hypercorn event loop that owns its aiohttp sessions.
 """
 
 import asyncio
-import inspect
 import io
 import json
 import logging
@@ -313,13 +312,13 @@ _remote_connectivity: dict[str, _ConnectivityProbeState] = {}
 
 def set_remote_online(remote_id: str, online: bool) -> None:
     """Called by device.py to push connectivity changes into the web server."""
-    caller = inspect.stack()[1].function
-    _LOG.debug(
-        "[%s] set_remote_online(%s) called from %s",
-        remote_id,
-        online,
-        caller,
-    )
+    if _LOG.isEnabledFor(logging.DEBUG):
+        _LOG.debug(
+            "[%s] set_remote_online(%s) called from %s",
+            remote_id,
+            online,
+            sys._getframe(1).f_code.co_name,
+        )
     _remote_online[remote_id] = online
     if not online:
         invalidate_integration_status(remote_id)
@@ -330,13 +329,13 @@ def is_remote_online(remote_id: str | None) -> bool:
     if not remote_id:
         return False
     result = _remote_online.get(remote_id, False)
-    caller = inspect.stack()[1].function
-    _LOG.debug(
-        "[%s] is_remote_online -> %s, called from %s",
-        remote_id,
-        result,
-        caller,
-    )
+    if _LOG.isEnabledFor(logging.DEBUG):
+        _LOG.debug(
+            "[%s] is_remote_online -> %s, called from %s",
+            remote_id,
+            result,
+            sys._getframe(1).f_code.co_name,
+        )
     return result
 
 
@@ -1819,7 +1818,9 @@ async def _get_installed_integrations(
                     for item in integrations
                 ),
             )
-        else:
+        # Check after publishing: set_remote_online(False) can run on another
+        # thread at any time and marks the flag before it invalidates.
+        if not complete_scan or not is_remote_online(remote_id):
             invalidate_integration_status(remote_id)
     return integrations
 
@@ -3614,8 +3615,6 @@ async def get_versions():
 # =============================================================================
 
 
-
-
 @app.route("/api/v1/settings", methods=["GET"])
 async def api_v1_get_settings():
     """Return settings and UI preferences for the SPA settings form."""
@@ -5057,16 +5056,16 @@ class WebServer:
         self._shutdown_event = _asyncio.Event()
         try:
             cleanup_stale_archives()
-            is_docker = os.environ.get("UC_CONFIG_HOME", "").startswith("/config")
+            is_external = is_external_mode()
             _LOG.info(
                 "Creating Hypercorn server on %s:%d%s",
                 self._host,
                 self._port,
-                "" if is_docker else f" (legacy notice on :{LEGACY_WEB_SERVER_PORT})",
+                "" if is_external else f" (legacy notice on :{LEGACY_WEB_SERVER_PORT})",
             )
             config = HypercornConfig()
             bindings = [f"{self._host}:{self._port}"]
-            if not is_docker:
+            if not is_external:
                 bindings.append(f"{self._host}:{LEGACY_WEB_SERVER_PORT}")
             config.bind = bindings
             config.loglevel = "WARNING"

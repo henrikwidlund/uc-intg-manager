@@ -19,6 +19,7 @@ from manager_webview import IntegrationManagerWebView, manager_webview_url  # no
 @pytest.fixture
 def remote(monkeypatch, tmp_path):
     monkeypatch.setenv("UC_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("UC_INTG_MANAGER_EXTERNAL", raising=False)
     monkeypatch.delenv("UC_INTG_MANAGER_WEBVIEW_URL", raising=False)
     monkeypatch.delenv("UC_INTEGRATION_INTERFACE", raising=False)
     monkeypatch.setattr(manager_webview, "WEB_SERVER_PORT", 9999)
@@ -146,3 +147,17 @@ def test_invalid_or_credential_bearing_url_is_rejected(remote, monkeypatch, url)
     monkeypatch.setenv("UC_INTG_MANAGER_WEBVIEW_URL", url)
     with pytest.raises(ValueError, match="HTTP"):
         manager_webview_url(remote.address)
+
+
+@pytest.mark.parametrize(
+    "config_home,override,host",
+    [
+        ("/home/user/.config", "1", "192.0.2.10"),
+        ("/config", "0", "127.0.0.1"),
+    ],
+)
+def test_external_override_decides_host(remote, monkeypatch, config_home, override, host):
+    monkeypatch.setenv("UC_CONFIG_HOME", config_home)
+    monkeypatch.setenv("UC_INTG_MANAGER_EXTERNAL", override)
+    monkeypatch.setenv("UC_INTEGRATION_INTERFACE", "192.0.2.10")
+    assert manager_webview_url(remote.address) == f"http://{host}:9999/manager/remote"

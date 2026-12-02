@@ -15,6 +15,9 @@ class IntegrationStatus:
     integrations_with_errors: int | None = None
 
 
+_UNKNOWN = IntegrationStatus()
+_UNAVAILABLE = IntegrationStatus(sensor.States.UNAVAILABLE)
+
 _statuses: dict[str, IntegrationStatus] = {}
 _lock = Lock()
 
@@ -22,7 +25,7 @@ _lock = Lock()
 def get_integration_status(remote_id: str) -> IntegrationStatus:
     """Read an immutable snapshot without crossing event-loop boundaries."""
     with _lock:
-        return _statuses.get(remote_id, IntegrationStatus())
+        return _statuses.get(remote_id, _UNKNOWN)
 
 
 def set_integration_status(remote_id: str, updates: int, errors: int) -> None:
@@ -34,4 +37,4 @@ def set_integration_status(remote_id: str, updates: int, errors: int) -> None:
 def invalidate_integration_status(remote_id: str) -> None:
     """Do not expose stale counts as healthy measurements after a failed scan."""
     with _lock:
-        _statuses[remote_id] = IntegrationStatus(sensor.States.UNAVAILABLE)
+        _statuses[remote_id] = _UNAVAILABLE

@@ -95,6 +95,16 @@ def test_partial_scan_is_unavailable_instead_of_zero(remote_id, scan, endpoint):
     assert status.integrations_with_errors is None
 
 
+def test_remote_offline_during_scan_does_not_publish_counts(remote_id, scan):
+    async def drivers_then_offline():
+        ws.set_remote_online(remote_id, False)
+        return []
+
+    scan.get_drivers.side_effect = drivers_then_offline
+    asyncio.run(ws._get_installed_integrations(remote_id))
+    assert get_integration_status(remote_id).state == sensor.States.UNAVAILABLE
+
+
 def test_empty_scan_is_a_valid_zero(remote_id, scan):
     scan.get_integrations.return_value = []
     scan.get_drivers.return_value = []

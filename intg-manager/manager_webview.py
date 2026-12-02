@@ -6,7 +6,7 @@ import socket
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from const import WEB_SERVER_PORT, RemoteConfig
+from const import WEB_SERVER_PORT, RemoteConfig, is_external_mode
 from ucapi import EntityTypes, webview
 from ucapi_framework import WebViewEntity, create_entity_id
 
@@ -32,9 +32,8 @@ def manager_webview_url(remote_address: str) -> str:
             )
         return override
 
-    config_home = os.getenv("UC_CONFIG_HOME", "")
     host = "127.0.0.1"
-    if not config_home or config_home.startswith("/config"):
+    if is_external_mode():
         # External installs need the manager host's address, not the managed Remote's.
         host = os.getenv("UC_INTEGRATION_INTERFACE", "").strip().strip("[]")
         if host in ("", "0.0.0.0", "::"):
