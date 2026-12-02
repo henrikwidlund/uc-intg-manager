@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Integration Manager webview entity** — Open the Remote-optimized manager directly from a profile page or activity, with native button defaults and device-state events. Docker installs can override its URL with `UC_INTG_MANAGER_WEBVIEW_URL`.
 - **Status sensors** — Add “Updates available” and “Integrations with errors” counts for each configured Remote. Counts refresh through the existing background checks without opening the manager; error counts include disconnected integrations, and failed reads make the sensors unavailable.
+- **Activity cleanup** — Remove unused and missing activity entities from the Diagnostics page.
+- **`UC_INTG_MANAGER_EXTERNAL`** — Force external (Docker/server) mode on or off. The Docker image sets it to `1`.
 
 ### Changed
 
@@ -18,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Share locked runtime, development, and packaging dependencies across CI, local development, and Docker images.
 - Build Docker images concurrently with device packages while preserving multi-architecture images and stable-only `latest` tags.
 - Update ucapi to 0.8.0, ucapi-framework to 1.10.0, and unfurled to 0.7.0 or later.
+- Integrations, drivers and integration logs are loaded in parallel.
+
+### Fixed
+
+- **External mode web UI** — The web server keeps running in external mode. A watchdog restarts it when it stops responding.
+- **Web server on the Remote** — The web server is restarted when it has stopped or does not respond twice in a row while it should run. It is stopped on battery when "shutdown on battery" is on.
+- The legacy port 8088 is only bound when not in external mode, also when `UC_INTG_MANAGER_EXTERNAL` sets the mode.
+- **Multiple Remotes** — Connect, disconnect and standby events only affect the Remote that sent them.
+- **Offline Remote** — Pages no longer wait for a Remote that is known to be offline.
 
 ---
 
