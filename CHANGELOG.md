@@ -5,7 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 3.4.0 - 2026-12-01
+
+### Added
+
+- **Integration Manager webview entity** — Open the Remote-optimized manager directly from a profile page or activity, with native button defaults and device-state events. Docker installs can override its URL with `UC_INTG_MANAGER_WEBVIEW_URL`.
+- **Status sensors** — Add “Updates available” and “Integrations with errors” counts for each configured Remote. Counts refresh through the existing background checks without opening the manager; error counts include disconnected integrations, and failed reads make the sensors unavailable.
+
+### Changed
+
+- Build device packages natively on Linux ARM64 with Python 3.14 and uv, using a glibc 2.35 baseline for glibc 2.38 devices.
+- Share locked runtime, development, and packaging dependencies across CI, local development, and Docker images.
+- Build Docker images concurrently with device packages while preserving multi-architecture images and stable-only `latest` tags.
+- Update ucapi to 0.8.0, ucapi-framework to 1.10.0, and unfurled to 0.7.0 or later.
+
+---
+
+## 3.3.3 - 2026-11-17
+
+### Fixed
+
+- Corrects incorrectly reported unused number entities in the diagnosic reports
+
+---
+
+## 3.3.2 - 2026-11-17
+
+### Fixed
+
+- **Reconnect after standby** — Retry failed Remote connection tests with a delay that grows from 2 to 30 seconds, allowing Integration Manager to recover when Wi-Fi is not ready immediately after wake. Retries stop when the Remote enters standby or disconnects.
+
+---
+
+## v3.3.1 - 2026-11-14
+
+### Fixed
+
+- **Web server session cleanup** — Prevent HTTP sessions from surviving their event loop during shutdown, server failures, and restarts, which could cause "Event loop is closed" errors when loading installed integrations.
 
 ---
 

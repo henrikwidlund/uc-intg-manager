@@ -16,6 +16,34 @@ A web-based integration manager for [Unfolded Circle Remote Two/3](https://www.u
 
 ## Features
 
+### Remote screen
+
+Open `/manager/remote` on the manager's web server, or choose **Remote view** in the sidebar, for a dedicated Remote interface. It shares the manager's currently active Remote; its name is shown at the top.
+
+- **Updates:** review disconnected/error integrations and available updates, and confirm each update individually. Firmware compatibility and management restrictions still apply. Manager self-updates use the full interface.
+- **Entity issues:** inspect missing (orphaned) and unused entities grouped by activity. Missing entities can still be referenced by steps or controls. Both lists offer **Remove from activity**, with confirmation. Missing-entity cleanup rechecks availability and removes broken activity steps and controls. Unused cleanup skips entities that have become referenced since the scan. Configured entities remain on the Remote. The main Diagnostics page offers the same cleanup controls.
+- **System:** view unread system-message counts and expandable summaries without marking messages read, or restart/shut down the active Remote with confirmation.
+
+Use left/right on the D-pad, swipe horizontally, or tap the bottom arrows to switch pages without reloading. Up/down scrolls the content; touch scrolling, Page Up/Down, Home and End are also supported. Tab moves between buttons and Enter activates them. The confirmation initially focuses Cancel. The webview's default Back action closes the webview; Escape cancels a confirmation when mapped to a key.
+
+The dedicated layout follows the app's colors and typography, with large controls and a fixed header/footer around vertically scrolling content. It fills the available viewport, including shorter activity widgets, instead of adding a breakpoint to the full manager. Hardware sizes are [480 × 800 for Remote 3 and 480 × 854 for Remote Two](https://github.com/unfoldedcircle/remote-ui/blob/main/docs/adr/0008-remote-two-and-remote-3-with-feature-parity.md).
+
+On [compatible firmware (2.14.0 or newer)](https://unfoldedcircle.github.io/core-api/entities/entity_webview.html), the integration offers an **Integration Manager** webview entity for each configured Remote. Add the entity through the integration's entity configuration, then place it on a profile page or in an activity. Existing installations can add it without repeating connection setup.
+
+The entity defaults to `/manager/remote` on the manager's web server, 100% zoom, the Remote's default button mappings, a matching dark loading background, hidden browser navigation, no periodic page reload, and `device_api: true`. Core manages its availability and the Remote UI handles its commands. The view shares the manager's active Remote, rather than switching to the Remote associated with the entity.
+
+When installed on the Remote, the default URL is `http://127.0.0.1:9999/manager/remote`. The port follows `UC_INTG_MANAGER_HTTP_PORT`. External installs use `UC_INTEGRATION_INTERFACE` when it specifies a host address; otherwise they detect the local address used to reach the configured Remote. For Docker bridge networking, published ports, or a reverse proxy, set `UC_INTG_MANAGER_WEBVIEW_URL` to the full URL reachable **from the Remote**, for example `http://192.168.1.10:9999/manager/remote`. Pass it into the container with `-e UC_INTG_MANAGER_WEBVIEW_URL=...` or a Compose `environment` entry. This URL contains no API key or PIN.
+
+The screen refreshes status, updates, and unread messages once a minute while their pages are visible; entity scans run when their page opens or when refreshed. Entity removal requires an unfurled release containing `helpers.remove_activity_entities(...)` (unused cleanup uses `only_unused=True`; missing-entity cleanup uses `False` after verifying that the entity is still missing).
+
+The entity enables the [WebView device state API](https://unfoldedcircle.github.io/core-api/entities/entity_webview.html#device-state-for-web-pages) by default. If creating a webview manually, enable `device_api: true` in its options. The Remote view pauses polling while hidden or suspended and refreshes the selected Remote's status and displayed page after waking, retrying reads briefly while Wi-Fi recovers. Update reconnection checks account for time spent asleep. Waking never repeats updates, removals, restarts, or shutdowns. Decorative spinners stop in power-saving mode. Ordinary browsers and older firmware use page visibility as a fallback. Battery and charging information continue to come from the manager's selected Remote; background backups, notifications, and update checks are unaffected.
+
+### Status sensors
+
+Each configured Remote also offers **Updates available** and **Integrations with errors** sensor entities. Add them through the integration's entity configuration and place them on an activity page or profile for status without opening the manager.
+
+The counts belong to that configured Remote, independently of the active Remote selected in the web interface. Updates use the manager's cached release checks, including known updates for externally managed integrations and installed drivers awaiting configuration. Error counts include error and disconnected states. The existing background checks refresh the sensor values on the normal polling cycle; release availability follows the existing version-check schedule. Until a successful scan, the value is unknown; offline Remotes and failed reads make the sensors unavailable instead of displaying a misleading zero.
+
 ### Release Notes and Version Management
 
 Access comprehensive release information directly from the web interface.
@@ -276,8 +304,9 @@ when IM's web server starts again.
 
 ### Prerequisites
 
-- Python 3.11 or later
-- pip or uv package manager
+- Python 3.14 for development and builds (the application minimum remains 3.11)
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- Node.js 22 and npm for the React UI
 
 ### Local Development Setup
 
@@ -288,36 +317,32 @@ git clone https://github.com/JackJPowell/uc-intg-manager.git
 cd uc-intg-manager
 ```
 
-Create and activate a virtual environment:
+Install the locked development environment and build the UI:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\\Scripts\\activate
-```
-
-or using uv
-
-```bash
-uv venv
-source .venv/bin/activate  # On Windows: .venv\\Scripts\\activate
-```
-
-Install dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-or using uv
-
-```bash
-uv pip install -r requirements.txt
+uv sync --locked
+npm --prefix ui ci
+npm --prefix ui run build
 ```
 
 Run the driver:
 
 ```bash
-python -m intg-manager\driver.py
+uv run --locked python intg-manager/driver.py
 ```
+
+Use `uv run --locked` for development tools. Add runtime dependencies with
+`uv add LIBRARY` and development tools with `uv add --dev TOOL`; commit both
+`pyproject.toml` and `uv.lock`. Packaging tools belong in the `build` group
+(`uv add --group build TOOL`). Dependency declarations live only in `pyproject.toml`.
+
+The development container uses `docker compose -f dev/docker-compose.yml up --build`.
+Rebuild after dependency changes. Its Python environment lives at `/opt/venv`, so
+the `/app` source bind mount keeps dependencies available and nodemon reloads Python
+changes. Build the UI locally before starting this container.
+
+When changing the build Python version, update `.python-version` and both Docker
+base images together. See [release and validation instructions](docs/releases.md).
 
 Access the web interface at `http://localhost:9999`
 

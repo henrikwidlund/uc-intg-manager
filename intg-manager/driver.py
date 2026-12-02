@@ -21,6 +21,8 @@ from data_migration import migrate
 from device import IntegrationManagerDevice, _all_remote_configs
 from discover import ManagerDiscovery
 from log_handler import setup_log_handler
+from manager_sensor import IntegrationsWithErrorsSensor, UpdatesAvailableSensor
+from manager_webview import IntegrationManagerWebView
 from setup import RemoteSetupFlow
 from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, get_config_path
 from web_server import WebServer, is_remote_online
@@ -348,10 +350,13 @@ async def main():
     migrate()
 
     # Initialize the integration driver
-    # This integration doesn't expose entities - it's purely a web UI
     driver = IntegrationManagerDriver(
         device_class=IntegrationManagerDevice,
-        entity_classes=[],  # No entities exposed
+        entity_classes=[
+            IntegrationManagerWebView,
+            UpdatesAvailableSensor,
+            IntegrationsWithErrorsSensor,
+        ],
         driver_id="intg_manager_driver",
     )
 

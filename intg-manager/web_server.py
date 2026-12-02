@@ -48,6 +48,7 @@ from const import (
     is_external_mode,
 )
 from data_migration import migrate as migrate_v1_to_v2
+from integration_status import invalidate_integration_status, set_integration_status
 from log_handler import get_log_entries, get_log_handler
 from notification_manager import (
     get_notification_manager as _nm_get_notification_manager,
@@ -320,6 +321,8 @@ def set_remote_online(remote_id: str, online: bool) -> None:
         caller,
     )
     _remote_online[remote_id] = online
+    if not online:
+        invalidate_integration_status(remote_id)
 
 
 def is_remote_online(remote_id: str | None) -> bool:
@@ -827,7 +830,9 @@ def _registry_item_for_driver(
 _bundle_driver_cache: dict[tuple[int, str, str], dict[str, Any] | None] = {}
 
 
-async def _bundle_driver_data(client: Remote, driver: dict[str, Any]) -> dict[str, Any] | None:
+async def _bundle_driver_data(
+    client: Remote, driver: dict[str, Any]
+) -> dict[str, Any] | None:
     """The full driver data of an integration bundle (bundle.unfolded.tools), None for other drivers.
 
     GET /intg/drivers only returns driver summaries (no links, description or setup page), so a
@@ -963,11 +968,20 @@ def _bundle_child_registry_item(
 
     def repo(url: Any) -> str:
         return (
-            str(url or "").strip().lower().replace("http://", "https://").removesuffix(".git").rstrip("/")
+            str(url or "")
+            .strip()
+            .lower()
+            .replace("http://", "https://")
+            .removesuffix(".git")
+            .rstrip("/")
         )
 
     if child.get("repository"):
-        matches = [item for item in registry if repo(item.get("repository")) == repo(child["repository"])]
+        matches = [
+            item
+            for item in registry
+            if repo(item.get("repository")) == repo(child["repository"])
+        ]
         if len(matches) == 1:
             return matches[0]
     key = _canonical_integration_id(str(child.get("key", "")))
@@ -1490,7 +1504,9 @@ async def _run_automatic_updates(remote_id: str) -> None:
                 if not await _automatic_update_is_safe(remote_id):
                     return
                 try:
-                    if not await _apply_automatic_inplace_update(integration, remote_id):
+                    if not await _apply_automatic_inplace_update(
+                        integration, remote_id
+                    ):
                         return
                     _LOG.info(
                         "[%s] Automatically updated %s",
@@ -1540,10 +1556,13 @@ async def _get_installed_integrations(
 
     # Skip when the remote is known offline to not lock up the UI
     if not remote_id or not is_remote_online(remote_id):
+        if remote_id:
+            invalidate_integration_status(remote_id)
         return []
 
     client = _remote_clients.get(remote_id)
     if not client:
+        invalidate_integration_status(remote_id)
         return []
 
     # Load registry to check for supports_backup and metadata mappings.
@@ -1552,6 +1571,7 @@ async def _get_installed_integrations(
     integrations = []
     configured_driver_ids = set()
 
+    complete_scan = True
     # First, get all configured instances
     instances_result: list[Any] | BaseException
     drivers_result: list[Any] | BaseException
@@ -1564,6 +1584,7 @@ async def _get_installed_integrations(
         if isinstance(instances_result, asyncio.CancelledError):
             raise instances_result
         _LOG.error("Failed to get integrations: %s", instances_result)
+        complete_scan = False
         instances = []
     else:
         instances = instances_result
@@ -1571,6 +1592,7 @@ async def _get_installed_integrations(
         if isinstance(drivers_result, asyncio.CancelledError):
             raise drivers_result
         _LOG.error("Failed to get drivers: %s", drivers_result)
+        complete_scan = False
         drivers = []
     else:
         drivers = drivers_result
@@ -1786,6 +1808,19 @@ async def _get_installed_integrations(
 
         integrations.append(info)
 
+    if remote_id:
+        if complete_scan:
+            set_integration_status(
+                remote_id,
+                updates=sum(bool(item.update_available) for item in integrations),
+                errors=sum(
+                    "ERROR" in (item.state or "").upper()
+                    or (item.state or "").upper() == "DISCONNECTED"
+                    for item in integrations
+                ),
+            )
+        else:
+            invalidate_integration_status(remote_id)
     return integrations
 
 
@@ -1819,7 +1854,9 @@ async def _get_available_integrations(
     installed_drivers = {}  # driver_id -> (driver_type, version)
     configured_driver_ids = {}  # driver_id -> instance_id
     driver_names: dict[str, list[tuple[str, str, str]]] = {}
-    bundled_in: dict[str, str] = {}  # registry id -> name of the installed bundle containing it
+    bundled_in: dict[
+        str, str
+    ] = {}  # registry id -> name of the installed bundle containing it
 
     if client:
         try:
@@ -1843,7 +1880,9 @@ async def _get_available_integrations(
                         bundle_driver.get("name"), driver_id, remote_id=remote_id
                     )
                     for child in bundle_children(bundle_driver):
-                        if registry_id := _bundle_child_registry_item(registry, child).get("id"):
+                        if registry_id := _bundle_child_registry_item(
+                            registry, child
+                        ).get("id"):
                             bundled_in.setdefault(registry_id, bundle_name)
         except UnfurledError:
             pass
@@ -2568,7 +2607,9 @@ async def update_integration_inplace(driver_id: str):
                 )
 
             if not integration:
-                return jsonify({"status": "error", "message": "Integration not found"}), 404
+                return jsonify(
+                    {"status": "error", "message": "Integration not found"}
+                ), 404
 
             if integration.official:
                 return jsonify(
@@ -2585,11 +2626,15 @@ async def update_integration_inplace(driver_id: str):
                         "Integration bundles are rebuilt with the latest release of each integration",
                         400,
                     )
-                _LOG.info("Updating bundle %s through %s", integration.driver_id, BUNDLE_SITE)
+                _LOG.info(
+                    "Updating bundle %s through %s", integration.driver_id, BUNDLE_SITE
+                )
                 try:
                     await _install_bundle_update(integration, client)
                 except BundleError as error:
-                    _LOG.error("Bundle update of %s failed: %s", integration.driver_id, error)
+                    _LOG.error(
+                        "Bundle update of %s failed: %s", integration.driver_id, error
+                    )
                     return _api_error("update_failed", str(error), 502)
                 return await _updated_integration_response(integration, remote_id)
 
@@ -2620,7 +2665,9 @@ async def update_integration_inplace(driver_id: str):
                 ),
                 None,
             )
-            asset_pattern = registry_entry.get("asset_pattern") if registry_entry else None
+            asset_pattern = (
+                registry_entry.get("asset_pattern") if registry_entry else None
+            )
 
             # The release picker filters versions below this boundary, but an exact
             # tag can also be submitted manually. Enforce the same rule here.
@@ -2649,14 +2696,19 @@ async def update_integration_inplace(driver_id: str):
                     owner, repo, asset_pattern=asset_pattern, version=version
                 )
             else:
-                _LOG.info("In-place updating %s to latest version", integration.driver_id)
+                _LOG.info(
+                    "In-place updating %s to latest version", integration.driver_id
+                )
                 download_result = await _github_client.download_release_asset(
                     owner, repo, asset_pattern=asset_pattern
                 )
 
             if not download_result:
                 return jsonify(
-                    {"status": "error", "message": f"No release found for {owner}/{repo}"}
+                    {
+                        "status": "error",
+                        "message": f"No release found for {owner}/{repo}",
+                    }
                 ), 404
 
             with download_result as archive:
@@ -2666,7 +2718,9 @@ async def update_integration_inplace(driver_id: str):
                     archive.size,
                 )
                 await archive.install(client.api, update=True)
-            _LOG.info("In-place update of %s completed successfully", integration.driver_id)
+            _LOG.info(
+                "In-place update of %s completed successfully", integration.driver_id
+            )
             return await _updated_integration_response(integration, remote_id)
 
     except TimeoutError:
@@ -4168,7 +4222,7 @@ async def api_v1_system_messages():
         service = get_system_messages_service()
         unread = service.get_unread_messages()
         read = service.get_read_messages()
-        if unread:
+        if unread and request.args.get("markRead", "true").lower() != "false":
             service.mark_messages_as_read([message.id for message in unread])
 
         def serialize(message):
@@ -4396,6 +4450,8 @@ async def get_unused_activity_entities():
     """Return unused activity entities grouped by activity as JSON."""
     if not _get_active_remote_client():
         return jsonify({"data": {"activities": {}}})
+    if not is_remote_online(get_active_remote_id()):
+        return _api_error("remote_offline", "The active remote is offline", 503)
 
     try:
         unused = (
@@ -4432,6 +4488,99 @@ async def get_unused_activity_entities():
     except UnfurledError as e:
         _LOG.error("Failed to fetch unused activity entities: %s", e)
         return _api_error("unused_entities_unavailable", str(e), 502)
+
+
+@app.route("/api/v1/diagnostics/unused-activity-entities/remove", methods=["POST"])
+async def remove_unused_activity_entity():
+    """Remove one unused activity member, preserving configured Remote entities."""
+    return await _remove_activity_entity(only_unused=True)
+
+
+@app.route("/api/v1/diagnostics/orphaned-entities/remove", methods=["POST"])
+async def remove_orphaned_activity_entity():
+    """Remove one missing activity member and its broken references."""
+    return await _remove_activity_entity(only_unused=False)
+
+
+async def _remove_activity_entity(*, only_unused: bool):
+    """Share validation, locking and verification for activity cleanup."""
+    data = await request.get_json(silent=True)
+    if not isinstance(data, dict) or any(
+        not isinstance(data.get(key), str) or not data[key].strip()
+        for key in ("remoteId", "activityId", "entityId")
+    ):
+        return _api_error(
+            "invalid_entity_selection", "remoteId, activityId and entityId are required"
+        )
+    remote_id = get_active_remote_id()
+    if data["remoteId"] != remote_id:
+        return _api_error(
+            "remote_changed", "The selected Remote changed. Refresh and try again.", 409
+        )
+    client = _get_active_remote_client()
+    if not client or not is_remote_online(remote_id):
+        return _api_error("remote_offline", "The active Remote is offline", 503)
+    operation = (
+        "remove unused activity entity"
+        if only_unused
+        else "remove orphaned activity entity"
+    )
+    if await _try_acquire_operation_lock(operation, remote_id):
+        return _api_error(
+            "operation_in_progress",
+            "Another operation is already in progress on this Remote.",
+            409,
+        )
+    try:
+        activity_id, entity_id = data["activityId"], data["entityId"]
+        if not only_unused:
+            # Forced cleanup is restricted to entities that are still missing.
+            # Never trust the scan result from the browser's earlier request.
+            current = await client.api.get_activity(activity_id)
+            included = current["options"]["included_entities"]
+            if not any(
+                entity.get("entity_id") == entity_id
+                and entity.get("available") is False
+                for entity in included
+            ):
+                return _api_error(
+                    "entity_not_orphaned",
+                    "The entity is no longer missing. Rescan the activity before removing it.",
+                    409,
+                )
+        # Unused cleanup always rechecks usage; orphan cleanup also removes
+        # broken references through unfurled's explicit forced-removal option.
+        await client.helpers.remove_activity_entities(
+            activity_id, [entity_id], only_unused=only_unused
+        )
+        activity = await client.api.get_activity(activity_id)
+        included = activity["options"]["included_entities"]
+        if any(entity.get("entity_id") == entity_id for entity in included):
+            return _api_error(
+                "entity_in_use" if only_unused else "entity_removal_incomplete",
+                "The entity was not removed. It may now be in use; rescan the activity."
+                if only_unused
+                else "The missing entity was not removed. Rescan the activity.",
+                409,
+            )
+        return jsonify(
+            {
+                "data": {
+                    "activityId": activity_id,
+                    "entityId": entity_id,
+                    "removed": True,
+                }
+            }
+        )
+    except Exception as error:
+        _LOG.exception("Failed to remove activity entity: %s", error)
+        return _api_error(
+            "entity_removal_failed",
+            "Removal could not be verified. Rescan the activity before retrying.",
+            502,
+        )
+    finally:
+        await _release_operation_lock(remote_id, operation)
 
 
 @app.route("/api/v1/diagnostics/orphaned-ir-codesets")
@@ -4843,6 +4992,9 @@ class WebServer:
             _remote_clients[config.identifier] = self._make_remote(config)
             if config.identifier not in _remote_online:
                 _remote_online[config.identifier] = True
+        # Keep ownership separate from the global lookup: a replacement server
+        # can publish its clients while this server is still shutting down.
+        self._owned_remote_clients = list(_remote_clients.values())
         return previous_clients
 
     async def _replace_remotes_on_server_loop(
@@ -4862,7 +5014,7 @@ class WebServer:
 
     async def _close_remote_clients_on_server_loop(self) -> None:
         """Close unfurled resources before Hypercorn's owning loop exits."""
-        clients = list(_remote_clients.values())
+        clients = self._owned_remote_clients
         if not clients:
             return
         results = await asyncio.gather(
@@ -4924,14 +5076,29 @@ class WebServer:
             )
         except OSError as e:
             _LOG.error("Web server OS error (port may be in use): %s", e)
-            self._running = False
         except Exception as e:
             _LOG.error("Web server error: %s", e)
-            self._running = False
         finally:
-            if hasattr(self, "_loop"):
-                self._loop.close()
+            self._running = False
+            try:
+                # Hypercorn has finished draining requests. Cancel remaining
+                # background work before closing clients so it cannot reopen a
+                # session that would outlive this loop, including on startup errors.
+                loop.run_until_complete(self._cleanup_server_loop())
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                loop.close()
                 _asyncio.set_event_loop(None)
+
+    async def _cleanup_server_loop(self) -> None:
+        """Release pending work and HTTP sessions on their owning event loop."""
+        current_task = asyncio.current_task()
+        pending = [task for task in asyncio.all_tasks() if task is not current_task]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self._close_remote_clients_on_server_loop()
 
     async def _shutdown_trigger(self) -> None:
         """Awaitable trigger used by hypercorn to initiate graceful shutdown."""
@@ -4944,16 +5111,8 @@ class WebServer:
             return
 
         _LOG.info("Stopping web server")
-        loop = getattr(self, "_loop", None)
-        if loop is not None and loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    self._close_remote_clients_on_server_loop(), loop
-                ).result(timeout=5)
-            except Exception as error:
-                _LOG.warning(
-                    "Failed to close Remote clients before shutdown: %s", error
-                )
+        # Signal Hypercorn first. Its thread closes clients only after accepted
+        # requests have finished, immediately before closing the event loop.
         self._running = False
 
         if self._server_thread:
@@ -5144,6 +5303,7 @@ class WebServer:
             # Triggers error-state notifications automatically via _get_installed_integrations
             await _get_installed_integrations(remote_id)
         except Exception as e:
+            invalidate_integration_status(remote_id)
             _LOG.warning(
                 "[%s] Failed to check integration error states: %s", remote_id, e
             )
