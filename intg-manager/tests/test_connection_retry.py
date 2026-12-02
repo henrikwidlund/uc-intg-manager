@@ -18,6 +18,7 @@ from unfurled.helpers.exceptions import UnfurledError  # noqa: E402
 @pytest.fixture
 def make_device(monkeypatch):
     monkeypatch.setenv("UC_CONFIG_HOME", "/config")
+    monkeypatch.delenv("UC_INTG_MANAGER_EXTERNAL", raising=False)
     monkeypatch.setattr(device_module, "register_remote_config", Mock())
     monkeypatch.setattr(
         IntegrationManagerDevice, "_ensure_remote_in_manager_json", Mock()
@@ -121,7 +122,8 @@ def test_disconnect_cancels_shared_connection_and_next_wake_can_recover(
 
             await instance.disconnect()
             results = await asyncio.gather(first, second, return_exceptions=True)
-            assert all(isinstance(result, asyncio.CancelledError) for result in results)
+            # Callers whose own task was not cancelled get a failed connect.
+            assert results == [False, False]
             assert cancelled.is_set()
             assert instance._connected is False
             assert instance.is_connected is False

@@ -28,7 +28,7 @@ def server(monkeypatch):
     monkeypatch.setattr(ws, "_remote_clients", {"test": remote})
     monkeypatch.setattr(ws, "cleanup_stale_archives", lambda: None)
     yield instance, remote
-    # Also release leaked sessions when testing the pre-fix implementation.
+    # Close the session in case the server did not close it.
     asyncio.run(remote.close())
 
 
