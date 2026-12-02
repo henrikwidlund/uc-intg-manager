@@ -612,6 +612,54 @@ _OPERATION_LOCK_TIMEOUT = 15 * 60  # 15 minutes — force-release stale lock
 _UPDATE_OPERATION_TIMEOUT = 14 * 60
 
 
+class ServerLoopWaitTimeout(TimeoutError):
+    """The caller stopped waiting; the operation keeps running."""
+
+
+async def _wait_keep_on_timeout(
+    waiter: asyncio.Future[Any],
+    timeout: float,
+    operation: Coroutine[Any, Any, Any],
+    label: str | None,
+) -> Any:
+    """Return the result of waiter, or raise ServerLoopWaitTimeout after timeout.
+
+    timeout is in seconds. A timeout does not cancel waiter; its later end
+    is logged. A cancelled caller cancels waiter.
+    """
+    try:
+        await asyncio.wait((waiter,), timeout=timeout)
+    except asyncio.CancelledError:
+        waiter.cancel()
+        raise
+    if not waiter.done():
+        name = _operation_name(operation, label)
+        waiter.add_done_callback(lambda f: _log_late_outcome(f, name))
+        raise ServerLoopWaitTimeout(
+            f"Web server operation {name} not done after {timeout:.0f} s"
+        )
+    return waiter.result()
+
+
+def _operation_name(operation: Coroutine[Any, Any, Any], label: str | None) -> str:
+    """Return the qualified name of a coroutine with label, for log messages."""
+    name = getattr(operation, "__qualname__", type(operation).__name__)
+    return f"[{label}] {name}" if label else name
+
+
+def _log_late_outcome(waiter: asyncio.Future[Any], name: str) -> None:
+    """Log how an operation ended after its caller stopped waiting.
+
+    Cancel and error are logged at WARNING, a normal end at INFO.
+    """
+    if waiter.cancelled():
+        _LOG.warning("Web server operation %s was stopped after timeout", name)
+    elif (error := waiter.exception()) is not None:
+        _LOG.warning("Web server operation %s failed after timeout: %r", name, error)
+    else:
+        _LOG.info("Web server operation %s finished after timeout", name)
+
+
 @dataclass
 class _OperationState:
     in_progress: bool = False
@@ -5176,23 +5224,43 @@ class WebServer:
         """Port the web server is configured to bind to."""
         return self._port
 
-    async def run_on_server_loop(self, operation: Coroutine[Any, Any, Any]) -> Any:
+    async def run_on_server_loop(
+        self,
+        operation: Coroutine[Any, Any, Any],
+        *,
+        wait_timeout: float | None = None,
+        label: str | None = None,
+    ) -> Any:
         """Run a web-server operation on Hypercorn's event loop.
 
         Polling devices live on the integration driver's loop, while unfurled's
         Remote sessions belong to Hypercorn's loop.  Crossing that boundary
         through ``run_coroutine_threadsafe`` prevents aiohttp futures from
         being reused by the wrong event loop.
+
+        With wait_timeout, raise ServerLoopWaitTimeout when the operation is
+        not done after wait_timeout seconds. The operation is not cancelled
+        then and keeps running on the server loop. A cancelled caller still
+        cancels it.
+        label, for example a Remote id, is added to the timeout logs.
         """
         loop = getattr(self, "_loop", None)
         if loop is None or not loop.is_running():
             operation.close()
             raise RuntimeError("Web server event loop is not running")
         if asyncio.get_running_loop() is loop:
-            return await operation
+            if wait_timeout is None:
+                return await operation
+            return await _wait_keep_on_timeout(
+                asyncio.ensure_future(operation), wait_timeout, operation, label
+            )
         future = asyncio.run_coroutine_threadsafe(operation, loop)
         try:
-            return await asyncio.wrap_future(future)
+            if wait_timeout is None:
+                return await asyncio.wrap_future(future)
+            return await _wait_keep_on_timeout(
+                asyncio.wrap_future(future), wait_timeout, operation, label
+            )
         except asyncio.CancelledError:
             # The server loop cancels its own tasks when it stops. Report
             # that as an error so the caller's task is not cancelled.
@@ -5642,7 +5710,10 @@ class WebServer:
                     backed_up_count += 1
                     _LOG.debug("[%s] Backed up integration: %s", remote_id, driver_id)
 
-            _LOG.info(
+            _LOG.log(
+                logging.WARNING
+                if total_attempted and not backed_up_count
+                else logging.INFO,
                 "[%s] Scheduled backup complete: %d/%d integrations backed up",
                 remote_id,
                 backed_up_count,

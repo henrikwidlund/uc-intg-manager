@@ -32,6 +32,7 @@ from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, PollingDev
 from unfurled.api import CoreAPI
 from unfurled.helpers.exceptions import UnfurledError as RemoteAPIError
 from web_server import (
+    ServerLoopWaitTimeout,
     WebServer,
     set_remote_online,
     set_system_update_info,
@@ -53,6 +54,10 @@ _web_server_lock = asyncio.Lock()
 # Limit for connectivity and error-state calls on the web server loop, so a
 # hung loop cannot block polling or the watchdog.
 SERVER_LOOP_TIMEOUT = 60.0
+# Wait limits for long jobs on the web server loop. After the limit the
+# caller stops waiting; the job is not cancelled.
+SERVER_LOOP_CHECK_TIMEOUT = 5 * 60.0
+SERVER_LOOP_BACKUP_TIMEOUT = 14 * 60.0
 # Failed /health requests in a row before a running server is restarted.
 HEALTH_FAILURES_BEFORE_RESTART = 2
 
@@ -326,6 +331,10 @@ class IntegrationManagerDevice(PollingDevice):
 
         # Failed /health checks in a row (owner, on-remote mode)
         self._health = HealthCounter(f"[{self.log_id}]")
+        # Runs the health check apart from polling (on-remote mode).
+        self._health_task: asyncio.Task[None] | None = None
+        # Runs the initial integration checks after a server start.
+        self._initial_checks_task: asyncio.Task[None] | None = None
 
         # Track dock state
         self._is_docked: bool = False
@@ -507,12 +516,66 @@ class IntegrationManagerDevice(PollingDevice):
             # The base class emits connection/error events and starts polling
             # only after establish_connection() succeeds.
             if await super().connect():
+                self._start_health_task()
                 return True
             _LOG.info(
                 "[%s] Connection failed; retrying in %s seconds", self.log_id, delay
             )
             await asyncio.sleep(delay)
             delay = min(delay * 2, _CONNECTION_RETRY_MAX_DELAY)
+
+    @property
+    def _initial_checks_running(self) -> bool:
+        """Return whether the initial integration checks task runs."""
+        task = self._initial_checks_task
+        return task is not None and not task.done()
+
+    def _start_health_task(self) -> None:
+        """Start the health check task if it does not run (on-remote mode)."""
+        if self._is_external:
+            return
+        if self._health_task is None or self._health_task.done():
+            self._health_task = asyncio.create_task(self._health_loop())
+
+    async def _stop_background_tasks(self) -> None:
+        """Cancel the health check and initial check tasks and wait for them.
+
+        Also resets the health failure count.
+        """
+        tasks = [
+            task
+            for task in (self._health_task, self._initial_checks_task)
+            if task is not None and not task.done()
+        ]
+        self._health_task = None
+        self._initial_checks_task = None
+        # No health check runs until the next connect, so a counted failure
+        # must not make the polls after reconnect skip work.
+        self._health.reset()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+
+    async def _health_loop(self) -> None:
+        """Run the web server health check every POWER_POLL_INTERVAL seconds.
+
+        Runs in its own task, so server-loop work that hangs a poll does not
+        stop the health check.
+        """
+        while True:
+            await asyncio.sleep(POWER_POLL_INTERVAL)
+            try:
+                await self._check_web_server_health()
+            except Exception as e:
+                _LOG.error(
+                    "[%s] Health check error: %s", self.log_id, e, exc_info=True
+                )
 
     async def _test_remote_connection(self) -> bool:
         """Return whether the Remote responds to its public version endpoint."""
@@ -629,9 +692,11 @@ class IntegrationManagerDevice(PollingDevice):
 
             set_remote_online(self.identifier, False)
 
-            # Stop polling first, so a poll cannot start the web server again
-            # after it was stopped below.
+            # Stop polling, then the background tasks, so none of them can
+            # start the web server again after it was stopped below. Polling
+            # stops first because a poll can start the initial check task.
             await super().disconnect()
+            await self._stop_background_tasks()
 
             # Only stop web server if:
             # 1. We're running on the remote (not Docker), AND
@@ -705,14 +770,13 @@ class IntegrationManagerDevice(PollingDevice):
         periodic_check = self._poll_count % VERSION_CHECK_INTERVAL_POLLS == 0
 
         if periodic_check:
-            poll_tasks.append("versions/orphans/registry")
+            if not self._initial_checks_running:
+                poll_tasks.append("versions/orphans/registry")
             poll_tasks.append("system-update")
         if self._is_owner() and periodic_check:
             poll_tasks.append("repo-batch")
         poll_tasks.append("backup-check")
         poll_tasks.append("error-states")
-        if self._is_owner() and not self._is_external:
-            poll_tasks.append("health-check")
 
         tasks_str = ", ".join(poll_tasks) if poll_tasks else "dock-status-only"
         _LOG.debug(
@@ -738,12 +802,6 @@ class IntegrationManagerDevice(PollingDevice):
                     # Remote just undocked - stop web server
                     await self._on_undocked()
 
-                # Per-poll restart probe, before the server-loop work of this
-                # poll. Server-loop work without a timeout can still hang a
-                # poll and so delay this check. External mode uses the
-                # driver-level watchdog instead (see driver._web_server_watchdog).
-                await self._check_web_server_health()
-
             # Use global web server instance for polling tasks
             # This allows all remotes to perform their checks even if they're not the owner
             web_server = _web_server_instance
@@ -756,8 +814,10 @@ class IntegrationManagerDevice(PollingDevice):
                 and web_server.is_running
                 and self._poll_count % VERSION_CHECK_INTERVAL_POLLS == 0
             ):
-                # Per-remote task: Check integration versions for this remote
-                await self._check_integration_versions()
+                # Per-remote task: Check integration versions for this remote.
+                # Skipped while the initial checks run the same jobs.
+                if not self._initial_checks_running:
+                    await self._check_integration_versions()
 
                 # Per-remote task: Check for system firmware updates
                 await self._check_system_update()
@@ -774,9 +834,12 @@ class IntegrationManagerDevice(PollingDevice):
                 # Per-remote task: Scheduled backup for this remote
                 await self._check_scheduled_backup()
 
-            # Connectivity heartbeat + integration error states. Skipped while
-            # this device's health check (on-remote) counts a /health failure,
-            # so a hung server loop cannot delay the next health check.
+            # Connectivity heartbeat + integration error states. Read the
+            # server again: the health task can replace it during the checks
+            # above. Skipped while this device's health check (on-remote)
+            # counts a /health failure, so a hung server loop does not block
+            # the poll.
+            web_server = _web_server_instance
             if web_server and web_server.is_running and not self._health.failures:
                 async with asyncio.timeout(SERVER_LOOP_TIMEOUT):
                     if self._is_owner():
@@ -814,7 +877,8 @@ class IntegrationManagerDevice(PollingDevice):
         Called when the remote starts charging, at connect in external mode,
         and at connect on battery when shutdown_on_battery is off. In
         on-remote mode only the owner starts it; in external mode any
-        device does.
+        device does. Starts the initial integration checks in their own task
+        when needed.
         """
         _LOG.info("[%s] Remote charging started", self.log_id)
 
@@ -827,9 +891,12 @@ class IntegrationManagerDevice(PollingDevice):
             )
             return
 
-        # Runs without the lock: the checks can take a long time.
-        if run_checks:
-            await self._run_initial_integration_checks()
+        # Runs in its own task without the lock: the checks can take a long
+        # time and must not block connect or polling.
+        if run_checks and not self._initial_checks_running:
+            self._initial_checks_task = asyncio.create_task(
+                self._run_initial_integration_checks()
+            )
 
     async def _start_web_server(self) -> bool:
         """Start or reuse the web server. Caller holds _web_server_lock.
@@ -887,12 +954,22 @@ class IntegrationManagerDevice(PollingDevice):
         try:
             # Per-remote: Check for version updates
             await ws.run_on_server_loop(
-                ws.refresh_integration_versions(self.identifier)
+                ws.refresh_integration_versions(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
             )
             # Per-remote: Check for new integrations in registry
-            await ws.run_on_server_loop(ws.check_new_integrations(self.identifier))
+            await ws.run_on_server_loop(
+                ws.check_new_integrations(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
+            )
             # Per-remote: Check for orphaned entities in activities
-            await ws.run_on_server_loop(ws.check_orphaned_entities(self.identifier))
+            await ws.run_on_server_loop(
+                ws.check_orphaned_entities(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
+            )
             # Shared (owner only): Check for new system messages from GitHub
             if self._is_owner():
                 ws.check_system_messages()
@@ -945,17 +1022,23 @@ class IntegrationManagerDevice(PollingDevice):
             # Per-remote: Trigger the web server to refresh version data
             # This updates the cached update availability info and sends update notifications
             await web_server.run_on_server_loop(
-                web_server.refresh_integration_versions(self.identifier)
+                web_server.refresh_integration_versions(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
             )
 
             # Per-remote: Check for new integrations in registry
             await web_server.run_on_server_loop(
-                web_server.check_new_integrations(self.identifier)
+                web_server.check_new_integrations(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
             )
 
             # Per-remote: Check for orphaned entities in activities
             await web_server.run_on_server_loop(
-                web_server.check_orphaned_entities(self.identifier)
+                web_server.check_orphaned_entities(self.identifier),
+                wait_timeout=SERVER_LOOP_CHECK_TIMEOUT,
+                label=self.log_id,
             )
 
             # Shared (owner only): Check for new system messages from GitHub
@@ -1134,15 +1217,34 @@ class IntegrationManagerDevice(PollingDevice):
                 settings.backup_time,
             )
 
+            # Date of the start, so a backup that ends after midnight does not
+            # mark the next day as done.
+            today = datetime.now().strftime("%Y-%m-%d")
+
             # Perform the backup via web server
             # Per-remote task: backup for this remote only
-            backup_result = await web_server.run_on_server_loop(
-                web_server.perform_scheduled_backup(self.identifier)
-            )
+            try:
+                backup_result = await web_server.run_on_server_loop(
+                    web_server.perform_scheduled_backup(self.identifier),
+                    wait_timeout=SERVER_LOOP_BACKUP_TIMEOUT,
+                    label=self.log_id,
+                )
+            except ServerLoopWaitTimeout:
+                # The backup keeps running. Mark the start day as done, so no
+                # second backup starts while this one runs.
+                self._last_backup_date = today
+                _LOG.warning(
+                    "[%s] Scheduled backup not done after %.0f s - it keeps "
+                    "running, no new backup for %s",
+                    self.log_id,
+                    SERVER_LOOP_BACKUP_TIMEOUT,
+                    today,
+                )
+                return
 
             # Update last backup date on success
             if backup_result:
-                self._last_backup_date = datetime.now().strftime("%Y-%m-%d")
+                self._last_backup_date = today
                 _LOG.info("[%s] Scheduled backup completed successfully", self.log_id)
             else:
                 _LOG.warning("[%s] Scheduled backup failed", self.log_id)
@@ -1154,11 +1256,11 @@ class IntegrationManagerDevice(PollingDevice):
         """
         Restart the web server if it should be running but does not respond.
 
-        Called during each poll cycle. A missing or stopped server is
-        restarted at once. A running server is restarted after
-        HEALTH_FAILURES_BEFORE_RESTART failed /health requests in a row, so
-        a short busy period does not stop an install or backup. On-remote
-        mode only; external mode uses the driver-level watchdog.
+        Called by the health task every POWER_POLL_INTERVAL seconds. A
+        missing or stopped server is restarted at once. A running server is
+        restarted after HEALTH_FAILURES_BEFORE_RESTART failed /health requests
+        in a row, so a short busy period does not stop an install or backup.
+        On-remote mode only; external mode uses the driver-level watchdog.
         """
         # Only the web server owner performs health checks. Each early return
         # resets the count, so an old failure does not make the poll skip work.

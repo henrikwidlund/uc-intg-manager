@@ -217,7 +217,6 @@ def test_poll_pushes_sensor_updates_even_without_a_web_page(monkeypatch, remote_
             RemoteConfig(remote_id, "Remote", "192.0.2.1"), asyncio.get_running_loop()
         )
         device._is_external = True
-        device._check_web_server_health = AsyncMock()
         device.push_update = Mock()
         set_integration_status(remote_id, 2, 1)
         try:

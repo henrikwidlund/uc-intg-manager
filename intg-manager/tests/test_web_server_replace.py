@@ -462,10 +462,18 @@ def test_on_remote_disconnect_stops_polling_then_server(fake_server, monkeypatch
     monkeypatch.setattr(device_module, "_web_server_wanted", True)
     running = FakeServer()
     running.is_running = True
-    running.stop.side_effect = lambda: order.append("server")
     device_module._web_server_instance = running
 
+    tasks: list[asyncio.Task[None]] = []
+
+    def stop_server():
+        assert all(task.cancelled() for task in tasks)
+        order.append("server")
+
+    running.stop.side_effect = stop_server
+
     async def base_disconnect(_self):
+        assert not any(task.done() for task in tasks)
         order.append("polling")
 
     monkeypatch.setattr(PollingDevice, "disconnect", base_disconnect)
@@ -473,7 +481,14 @@ def test_on_remote_disconnect_stops_polling_then_server(fake_server, monkeypatch
     async def run():
         device = _new_device(monkeypatch, external=False)
         device._client = Mock(close=AsyncMock(side_effect=lambda: order.append("client")))
+        tasks.append(asyncio.create_task(asyncio.sleep(3600)))
+        tasks.append(asyncio.create_task(asyncio.sleep(3600)))
+        device._health_task, device._initial_checks_task = tasks
+        device._health.failures = 1
         await device.disconnect()
+        assert device._health.failures == 0
+        assert device._health_task is None
+        assert device._initial_checks_task is None
 
     asyncio.run(run())
     assert order == ["polling", "server", "client"]
@@ -903,7 +918,6 @@ def test_poll_skips_server_loop_work_while_health_failure_counted(
         device = _new_device(monkeypatch, external=False)
         device._is_docked = True
         device._get_dock_state = AsyncMock(return_value=True)
-        device._check_web_server_health = AsyncMock()
         device._check_scheduled_backup = AsyncMock()
         device.push_update = Mock()
         device._health.failures = 1
@@ -1101,3 +1115,378 @@ def test_connectivity_recheck_failure_logs_warning(fake_server, monkeypatch, cap
         r.levelno == logging.WARNING and "Connectivity recheck failed" in r.message
         for r in caplog.records
     )
+
+
+def test_wait_timeout_raises_and_keeps_operation_running(server_loop):
+    server, _loop = server_loop
+    release = threading.Event()
+    finished = threading.Event()
+
+    async def operation():
+        await asyncio.to_thread(release.wait, 5)
+        finished.set()
+
+    async def run():
+        with pytest.raises(ws.ServerLoopWaitTimeout):
+            await server.run_on_server_loop(operation(), wait_timeout=0.05)
+
+    asyncio.run(run())
+    release.set()
+    assert finished.wait(5)
+
+
+def test_wait_timeout_returns_result_in_time(server_loop):
+    server, _loop = server_loop
+
+    async def operation():
+        return 42
+
+    async def run():
+        return await server.run_on_server_loop(operation(), wait_timeout=5)
+
+    assert asyncio.run(run()) == 42
+
+
+def test_wait_timeout_caller_cancel_cancels_operation(server_loop):
+    server, _loop = server_loop
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    async def operation():
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def run():
+        call = asyncio.create_task(
+            server.run_on_server_loop(operation(), wait_timeout=60)
+        )
+        await asyncio.to_thread(started.wait, 5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(run())
+    assert cancelled.wait(5)
+
+
+def test_wait_timeout_server_side_cancel_becomes_runtime_error(server_loop):
+    server, loop = server_loop
+
+    async def run():
+        started = threading.Event()
+
+        async def operation():
+            started.set()
+            await asyncio.Future()
+
+        call = asyncio.create_task(
+            server.run_on_server_loop(operation(), wait_timeout=60)
+        )
+        await asyncio.to_thread(started.wait, 5)
+
+        def cancel_all():
+            for task in asyncio.all_tasks(loop):
+                task.cancel()
+
+        loop.call_soon_threadsafe(cancel_all)
+        with pytest.raises(RuntimeError, match="Web server stopped"):
+            await call
+
+    asyncio.run(run())
+
+
+def test_health_loop_runs_while_poll_hangs(fake_server, monkeypatch):
+    monkeypatch.setattr(device_module, "POWER_POLL_INTERVAL", 0.01)
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        checked = asyncio.Event()
+        calls = 0
+
+        async def check():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("boom")
+            checked.set()
+
+        device._check_web_server_health = check
+        device._get_dock_state = AsyncMock(return_value=False)
+        hang = asyncio.Event()
+        device._on_undocked = AsyncMock(side_effect=hang.wait)
+        device._is_docked = True
+        poll = asyncio.create_task(device.poll_device())
+        device._start_health_task()
+        await asyncio.wait_for(checked.wait(), 5)
+        assert not poll.done()
+        poll.cancel()
+        await device._stop_background_tasks()
+        assert calls >= 2
+
+    asyncio.run(run())
+
+
+def test_health_task_not_started_in_external_mode(fake_server, monkeypatch):
+    async def run():
+        device = _new_device(monkeypatch, external=True)
+        device._start_health_task()
+        assert device._health_task is None
+
+    asyncio.run(run())
+
+
+def test_connect_starts_health_task_once(fake_server, monkeypatch):
+    from ucapi_framework import PollingDevice
+
+    monkeypatch.setattr(PollingDevice, "connect", AsyncMock(return_value=True))
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        assert await device._connect_with_retry() is True
+        first = device._health_task
+        assert first is not None and not first.done()
+        assert await device._connect_with_retry() is True
+        assert device._health_task is first
+        await device._stop_background_tasks()
+        assert first.cancelled()
+
+    asyncio.run(run())
+
+
+def test_poll_uses_server_replaced_during_checks(fake_server, monkeypatch):
+    invalidate = Mock()
+    monkeypatch.setattr(device_module, "invalidate_integration_status", invalidate)
+    old = FakeServer()
+    old.is_running = True
+    new = FakeServer()
+    new.is_running = True
+    new.check_connectivity = Mock()
+    new.check_error_states = Mock()
+    device_module._web_server_instance = old
+
+    async def replace_during_backup():
+        old.is_running = False
+        device_module._web_server_instance = new
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        monkeypatch.setattr(type(device), "_is_owner", lambda self: False)
+        device._is_docked = True
+        device._get_dock_state = AsyncMock(return_value=True)
+        device._check_scheduled_backup = AsyncMock(side_effect=replace_during_backup)
+        device.push_update = Mock()
+        await device.poll_device()
+
+    asyncio.run(run())
+    invalidate.assert_not_called()
+    assert new.run_on_server_loop.await_count == 2
+    old.run_on_server_loop.assert_not_awaited()
+
+
+def test_scheduled_backup_timeout_marks_day_done(fake_server, monkeypatch, caplog):
+    running = FakeServer()
+    running.is_running = True
+    running.perform_scheduled_backup = Mock()
+    device_module._web_server_instance = running
+    monkeypatch.setattr(
+        device_module.Settings,
+        "load",
+        Mock(return_value=Mock(backup_configs=True, backup_time="03:00")),
+    )
+
+    from datetime import datetime
+
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 1, 1, 23, 59)
+    monkeypatch.setattr(device_module, "datetime", clock)
+
+    async def wait_past_midnight(*_args, **_kwargs):
+        clock.now.return_value = datetime(2026, 1, 2, 0, 13)
+        raise ws.ServerLoopWaitTimeout()
+
+    running.run_on_server_loop.side_effect = wait_past_midnight
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        device._is_backup_time = Mock(return_value=True)
+        await device._check_scheduled_backup()
+        return device
+
+    device = asyncio.run(run())
+    call = running.run_on_server_loop.await_args
+    assert call is not None
+    assert call.kwargs["wait_timeout"] == device_module.SERVER_LOOP_BACKUP_TIMEOUT
+    assert device._last_backup_date == "2026-01-01"
+    assert any(
+        r.levelno == logging.WARNING and "Scheduled backup not done" in r.message
+        for r in caplog.records
+    )
+
+
+def test_integration_checks_use_check_timeout(fake_server, monkeypatch):
+    running = FakeServer()
+    running.is_running = True
+    for name in (
+        "refresh_integration_versions",
+        "check_new_integrations",
+        "check_orphaned_entities",
+        "check_system_messages",
+    ):
+        setattr(running, name, Mock())
+    device_module._web_server_instance = running
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        await device._check_integration_versions()
+        await device._run_initial_integration_checks()
+        return device.log_id
+
+    log_id = asyncio.run(run())
+    calls = running.run_on_server_loop.await_args_list
+    assert len(calls) == 6
+    assert all(c.kwargs["label"] == log_id for c in calls)
+    assert all(
+        c.kwargs["wait_timeout"] == device_module.SERVER_LOOP_CHECK_TIMEOUT
+        for c in calls
+    )
+
+
+def test_on_docked_runs_initial_checks_in_own_task(fake_server, monkeypatch):
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        device._start_web_server = AsyncMock(return_value=True)
+        release = asyncio.Event()
+        checks = AsyncMock(side_effect=release.wait)
+        device._run_initial_integration_checks = checks
+        await asyncio.wait_for(device._on_docked(), 5)
+        first = device._initial_checks_task
+        assert first is not None and not first.done()
+        await device._on_docked()
+        assert device._initial_checks_task is first
+        await asyncio.sleep(0)
+        checks.assert_awaited_once()
+        release.set()
+        await first
+        await device._on_docked()
+        assert device._initial_checks_task is not first
+        await device._stop_background_tasks()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("saved", "level"), [(0, logging.WARNING), (1, logging.INFO)])
+def test_scheduled_backup_logs_warning_when_nothing_saved(
+    monkeypatch, caplog, saved, level
+):
+    integrations = [
+        Mock(driver_id="d1", version="1.0", state="CONFIGURED"),
+        Mock(driver_id="d2", version="1.0", state="CONFIGURED"),
+    ]
+    monkeypatch.setitem(ws._remote_clients, "r1", Mock())
+    monkeypatch.setattr(ws, "load_registry", lambda: [{"id": "d1"}, {"id": "d2"}])
+    monkeypatch.setattr(
+        ws, "_get_installed_integrations", AsyncMock(return_value=integrations)
+    )
+    monkeypatch.setattr(ws, "backup_support_status", lambda _v, _r: (True, ""))
+    results = iter([{"data": 1}] * saved + [None] * (2 - saved))
+    monkeypatch.setattr(
+        ws, "backup_integration", AsyncMock(side_effect=lambda *_a, **_k: next(results))
+    )
+    server = object.__new__(ws.WebServer)
+
+    with caplog.at_level(logging.INFO, logger=ws._LOG.name):
+        assert asyncio.run(server.perform_scheduled_backup("r1")) is bool(saved)
+    records = [r for r in caplog.records if "Scheduled backup complete" in r.message]
+    assert [r.levelno for r in records] == [level]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "level", "text"),
+    [
+        ("cancel", logging.WARNING, "was stopped after timeout"),
+        ("error", logging.WARNING, "failed after timeout"),
+        ("done", logging.INFO, "finished after timeout"),
+    ],
+)
+def test_wait_timeout_logs_late_outcome(server_loop, outcome, level, text):
+    server, loop = server_loop
+    release = threading.Event()
+    seen: list[int] = []
+    logged = threading.Event()
+
+    async def operation():
+        await asyncio.to_thread(release.wait, 5)
+        if outcome == "error":
+            raise ValueError("late")
+        if outcome == "cancel":
+            await asyncio.Future()
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            message = record.getMessage()
+            if "[r1]" in message and text in message:
+                seen.append(record.levelno)
+                logged.set()
+
+    handler = _Handler(level=logging.INFO)
+    old_level = ws._LOG.level
+    ws._LOG.setLevel(logging.INFO)
+    ws._LOG.addHandler(handler)
+    try:
+
+        async def run():
+            with pytest.raises(ws.ServerLoopWaitTimeout):
+                await server.run_on_server_loop(
+                    operation(), wait_timeout=0.05, label="r1"
+                )
+            release.set()
+            if outcome == "cancel":
+
+                def cancel_all():
+                    for task in asyncio.all_tasks(loop):
+                        task.cancel()
+
+                await asyncio.sleep(0.05)
+                loop.call_soon_threadsafe(cancel_all)
+            # The done callback runs on this loop; keep it alive until then.
+            await asyncio.to_thread(logged.wait, 5)
+
+        asyncio.run(run())
+    finally:
+        ws._LOG.removeHandler(handler)
+        ws._LOG.setLevel(old_level)
+    assert seen == [level]
+
+
+def test_poll_skips_version_checks_while_initial_checks_run(fake_server, monkeypatch):
+    running = FakeServer()
+    running.is_running = True
+    running.check_connectivity = Mock()
+    running.check_error_states = Mock()
+    device_module._web_server_instance = running
+
+    async def run():
+        device = _new_device(monkeypatch, external=False)
+        monkeypatch.setattr(type(device), "_is_owner", lambda self: False)
+        device._is_docked = True
+        device._get_dock_state = AsyncMock(return_value=True)
+        device._check_integration_versions = AsyncMock()
+        device._check_system_update = AsyncMock()
+        device._check_dock_updates = AsyncMock()
+        device._check_scheduled_backup = AsyncMock()
+        device.push_update = Mock()
+        device._poll_count = device_module.VERSION_CHECK_INTERVAL_POLLS - 1
+        device._initial_checks_task = asyncio.create_task(asyncio.sleep(3600))
+        await device.poll_device()
+        device._check_integration_versions.assert_not_awaited()
+        device._check_system_update.assert_awaited_once()
+        await device._stop_background_tasks()
+        device._poll_count = 2 * device_module.VERSION_CHECK_INTERVAL_POLLS - 1
+        await device.poll_device()
+        device._check_integration_versions.assert_awaited_once()
+
+    asyncio.run(run())
