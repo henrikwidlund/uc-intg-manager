@@ -5190,7 +5190,15 @@ class WebServer:
         if asyncio.get_running_loop() is loop:
             return await operation
         future = asyncio.run_coroutine_threadsafe(operation, loop)
-        return await asyncio.wrap_future(future)
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            # The server loop cancels its own tasks when it stops. Report
+            # that as an error so the caller's task is not cancelled.
+            task = asyncio.current_task()
+            if future.cancelled() and task is not None and not task.cancelling():
+                raise RuntimeError("Web server stopped during operation") from None
+            raise
 
     async def refresh_integration_versions(self, remote_id: str) -> None:
         """

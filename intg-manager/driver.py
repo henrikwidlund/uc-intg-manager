@@ -11,12 +11,10 @@ the driver, sets up logging, and starts the integration API.
 import asyncio
 import logging
 import os
-import socket
 
-import aiohttp
 import ucapi
 import device as _device_module
-from const import RemoteConfig, WEB_SERVER_PORT, is_external_mode
+from const import RemoteConfig, is_external_mode
 from data_migration import migrate
 from device import IntegrationManagerDevice, _all_remote_configs
 from discover import ManagerDiscovery
@@ -25,7 +23,7 @@ from manager_sensor import IntegrationsWithErrorsSensor, UpdatesAvailableSensor
 from manager_webview import IntegrationManagerWebView
 from setup import RemoteSetupFlow
 from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, get_config_path
-from web_server import WebServer, is_remote_online
+from web_server import is_remote_online
 
 _LOG = logging.getLogger("driver")
 
@@ -155,74 +153,23 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             _LOG.debug(
                 "Rechecking connectivity for all remotes after connect/exit-standby"
             )
-            await ws.run_on_server_loop(ws.check_all_remote_connectivity(force=True))
-
-
-_HEALTH_OK_BODIES = frozenset({"OK", "UPDATING"})
-
-
-def _tcp_port_in_use(port: int, timeout: float = 0.5) -> bool:
-    """Return True if any process is accepting TCP connections on 127.0.0.1:port.
-
-    Distinct from /health probing: this only answers "is the port bound?",
-    so it can detect a wedged-but-still-listening old server that would
-    refuse a new bind on the same port.
-    """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.settimeout(timeout)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
-    except OSError:
-        return False
-    finally:
-        sock.close()
-
-
-async def _web_server_port_reachable(port: int = WEB_SERVER_PORT, timeout: float = 2.0) -> bool:
-    """Return True if the local web server responds on /health with an
-    expected Integration Manager body ("OK" or "UPDATING").
-
-    Verifies both HTTP 200 and the body so an unrelated process answering
-    on the same port can't masquerade as a healthy Integration Manager.
-    """
-    try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=timeout)
-        ) as session:
-            async with session.get(f"http://127.0.0.1:{port}/health") as resp:
-                if resp.status != 200:
-                    return False
-                body = (await resp.text()).strip()
-                return body in _HEALTH_OK_BODIES
-    except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
-        return False
-
-
-async def _wait_for_web_server_ready(
-    ws, max_wait: float = 5.0, poll: float = 0.2
-) -> bool:
-    """Return True once the given WebServer is running and its port accepts
-    connections. Gives up after max_wait wall-clock seconds (accounting for
-    time spent inside the HTTP probe itself)."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max_wait
-    while loop.time() < deadline:
-        await asyncio.sleep(poll)
-        if not ws.is_running:
-            return False
-        remaining = max(0.1, deadline - loop.time())
-        if await _web_server_port_reachable(ws.port, timeout=remaining):
-            return True
-    return False
+            try:
+                await ws.run_on_server_loop(ws.check_all_remote_connectivity(force=True))
+            except Exception as e:
+                _LOG.warning("Connectivity recheck failed: %r", e)
 
 
 async def _web_server_watchdog(interval: float = 30) -> None:
     """Restart the web server if it stops serving and refresh remote status.
 
-    Restart triggers: instance cleared, `is_running` is False, or the
-    listening port stops accepting connections. The connectivity probe
-    runs every cycle to keep status fresh while device polling is idle.
+    Restart triggers: instance cleared or `is_running` is False (at once),
+    or /health does not answer OK or UPDATING in
+    HEALTH_FAILURES_BEFORE_RESTART cycles in a row. The connectivity probe
+    runs each cycle while the server is healthy, so status stays fresh while
+    device polling is idle. It is skipped while a /health failure is counted
+    or after a failed restart.
     """
+    health = _device_module.HealthCounter("Watchdog:")
     # Let the server bind before the first probe.
     await asyncio.sleep(0.2)
     while True:
@@ -231,91 +178,26 @@ async def _web_server_watchdog(interval: float = 30) -> None:
                 await asyncio.sleep(interval)
                 continue
             ws = _device_module._web_server_instance
-            port_alive = (
-                await _web_server_port_reachable(ws.port) if ws is not None else False
-            )
-            if ws is None or not ws.is_running or not port_alive:
+            if await health.needs_restart(ws):
                 _LOG.warning(
-                    "Watchdog: web server unhealthy (instance=%s, running=%s, port_alive=%s) - restarting",
+                    "Watchdog: web server unhealthy (instance=%s, running=%s) - restarting",
                     "present" if ws else "missing",
                     getattr(ws, "is_running", False),
-                    port_alive,
                 )
-                if ws is not None:
-                    try:
-                        # stop() joins the Hypercorn thread (up to 5s).
-                        await asyncio.to_thread(ws.stop)
-                    except Exception as e:
-                        _LOG.warning("Watchdog: stop() during cleanup failed: %s", e)
-                    # Wait for the OS to release the listening port before
-                    # creating a new WebServer; otherwise the new instance
-                    # races the kernel TIME_WAIT and may fail to bind. Use a
-                    # raw TCP probe rather than /health because a wedged old
-                    # server can stop answering /health while still holding
-                    # the bind.
-                    stopped_port = ws.port
-                    port_released = False
-                    for _ in range(15):
-                        if not await asyncio.to_thread(_tcp_port_in_use, stopped_port):
-                            port_released = True
-                            break
-                        await asyncio.sleep(0.2)
-                    if not port_released:
-                        # Old listener still bound — abort this cycle.
-                        # Creating a new WebServer would clear shared globals
-                        # the live server depends on and corrupt its state.
-                        _LOG.error(
-                            "Watchdog: port %d still bound after stop() - skipping restart this cycle",
-                            stopped_port,
-                        )
-                        await asyncio.sleep(interval)
-                        continue
-                else:
-                    # No instance to stop, but a previous Hypercorn thread
-                    # may still hold the port (stop() returned after its 5s
-                    # join timeout). Constructing WebServer now would clear
-                    # the shared globals the old thread still references.
-                    if await asyncio.to_thread(_tcp_port_in_use, WEB_SERVER_PORT):
-                        _LOG.error(
-                            "Watchdog: port %d still bound while instance is missing - skipping restart this cycle",
-                            WEB_SERVER_PORT,
-                        )
-                        await asyncio.sleep(interval)
-                        continue
-                # Only publish the new instance after the grace period
-                # confirms the background thread is still running and the
-                # port is actually accepting connections. Hypercorn may
-                # bind-fail (port in use, OSError) after start() has
-                # already flipped `_running` True, so an early assignment
-                # leaks a doomed instance to other tasks.
-                new_ws = WebServer(remote_configs=_all_remote_configs)
-                new_ws.start()
-                if await _wait_for_web_server_ready(new_ws):
-                    _device_module._web_server_instance = new_ws
-                    _LOG.info("Watchdog: web server restarted successfully")
-                    ws = new_ws
-                else:
-                    # Tear down the unhealthy instance so the next iteration
-                    # starts from a clean slate.
-                    _LOG.error(
-                        "Watchdog: restart attempt failed (running=%s) - retrying in %ss",
-                        new_ws.is_running,
-                        interval,
-                    )
-                    try:
-                        await asyncio.to_thread(new_ws.stop)
-                    except Exception as e:
-                        _LOG.warning(
-                            "Watchdog: stop() of failed instance raised: %s", e
-                        )
-                    _device_module._web_server_instance = None
-                    await asyncio.sleep(interval)
-                    continue
+                async with _device_module._web_server_lock:
+                    ws = await _device_module.restart_web_server_locked(ws)
+            elif health.failures:
+                # Running, but the last /health check failed: skip the probe.
+                ws = None
+            if ws is None:
+                await asyncio.sleep(interval)
+                continue
 
             try:
-                await ws.run_on_server_loop(ws.check_all_remote_connectivity())
+                async with asyncio.timeout(_device_module.SERVER_LOOP_TIMEOUT):
+                    await ws.run_on_server_loop(ws.check_all_remote_connectivity())
             except Exception as e:
-                _LOG.debug("Watchdog connectivity probe failed: %s", e)
+                _LOG.warning("Watchdog connectivity probe failed: %r", e)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -375,37 +257,24 @@ async def main():
     # On-remote installs start it lazily from dock/charge state.
     if is_external_mode():
         if _all_remote_configs:
-            existing = _device_module._web_server_instance
-            if existing is not None and existing.is_running:
-                # A device's _on_docked() (or a prior boot path) already
-                # published a running instance. Constructing another
-                # WebServer here would clear shared module globals out
-                # from under the live server thread.
-                _LOG.info(
-                    "External mode detected at boot - web server already running, reusing"
-                )
-            else:
-                _LOG.info(
-                    "External mode detected at boot - starting web server with %d configured remote(s)",
-                    len(_all_remote_configs),
-                )
-                ws = WebServer(remote_configs=_all_remote_configs)
-                ws.start()
-                # Verify the background thread bound the port before
-                # publishing. If start fails (port in use), leave the
-                # global as None and let the watchdog retry.
-                if await _wait_for_web_server_ready(ws):
-                    _device_module._web_server_instance = ws
-                else:
-                    _LOG.error(
-                        "External mode boot: web server failed to start - watchdog will retry"
+            async with _device_module._web_server_lock:
+                existing = _device_module._web_server_instance
+                if existing is not None and existing.is_running:
+                    # A device's _on_docked() (or a prior boot path) already
+                    # published a running instance. Constructing another
+                    # WebServer here would clear shared module globals out
+                    # from under the live server thread.
+                    _LOG.info(
+                        "External mode detected at boot - web server already running, reusing"
                     )
-                    try:
-                        await asyncio.to_thread(ws.stop)
-                    except Exception as e:
-                        _LOG.warning(
-                            "External mode boot: stop() of failed instance raised: %s",
-                            e,
+                else:
+                    _LOG.info(
+                        "External mode detected at boot - starting web server with %d configured remote(s)",
+                        len(_all_remote_configs),
+                    )
+                    if await _device_module.replace_web_server_locked(existing) is None:
+                        _LOG.error(
+                            "External mode boot: web server failed to start - watchdog will retry"
                         )
         else:
             # No remotes yet; watchdog brings the server up after setup.

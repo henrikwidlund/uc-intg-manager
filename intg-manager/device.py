@@ -15,7 +15,9 @@ from asyncio import AbstractEventLoop
 from datetime import datetime
 from typing import Any
 
+import aiohttp
 from const import (
+    LEGACY_WEB_SERVER_PORT,
     MANAGER_DATA_FILE,
     POWER_POLL_INTERVAL,
     VERSION_CHECK_INTERVAL_POLLS,
@@ -39,7 +41,20 @@ _LOG = logging.getLogger(__name__)
 
 # Module-level web server coordination
 _all_remote_configs: list[RemoteConfig] = []
+# The only reference to the running web server.
 _web_server_instance: WebServer | None = None
+# True while a device wants the server to run. Health checks only restart
+# the server while it is set; stop_web_server_locked() clears it. The
+# external-mode watchdog does not read it.
+_web_server_wanted: bool = False
+# Serializes every path that starts, stops or publishes the web server.
+_web_server_lock = asyncio.Lock()
+
+# Limit for connectivity and error-state calls on the web server loop, so a
+# hung loop cannot block polling or the watchdog.
+SERVER_LOOP_TIMEOUT = 60.0
+# Failed /health requests in a row before a running server is restarted.
+HEALTH_FAILURES_BEFORE_RESTART = 2
 
 # Allow Wi-Fi to recover after wake without abandoning the connection.
 _CONNECTION_RETRY_DELAY = 2
@@ -70,6 +85,202 @@ async def _async_port_in_use(port: int, timeout: float = 0.5) -> bool:
     except OSError:
         pass
     return True
+
+
+# Bodies that /health returns when the Integration Manager is serving.
+_HEALTH_OK_BODIES = frozenset({"OK", "UPDATING"})
+
+
+async def web_server_reachable(port: int, timeout: float = 2.0) -> bool:
+    """Return True if the Integration Manager answers on /health.
+
+    Checks both HTTP 200 and the body, so another process that listens on
+    the same port does not count as a healthy server.
+    """
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as session:
+            async with session.get(f"http://127.0.0.1:{port}/health") as resp:
+                if resp.status != 200:
+                    return False
+                body = (await resp.text(errors="replace")).strip()
+                return body in _HEALTH_OK_BODIES
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+        return False
+
+
+async def _wait_for_web_server_ready(
+    ws: WebServer, max_wait: float = 15.0, poll: float = 0.2
+) -> bool:
+    """Return True once ws is running and answers on /health.
+
+    WebServer.start() sets is_running before Hypercorn binds the port, so
+    only a successful /health request counts. Gives up after max_wait
+    seconds, including the time spent in each request.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max_wait
+    while loop.time() < deadline:
+        await asyncio.sleep(poll)
+        if not ws.is_running:
+            return False
+        remaining = max(0.1, deadline - loop.time())
+        if await web_server_reachable(ws.port, timeout=remaining):
+            return True
+    return False
+
+
+async def _wait_for_port_free(port: int, attempts: int = 15) -> bool:
+    """Return True once nothing accepts TCP connections on port."""
+    for _ in range(attempts):
+        if not await _async_port_in_use(port):
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def replace_web_server_locked(old: WebServer | None) -> WebServer | None:
+    """Stop old, then start and publish a new web server.
+
+    The caller must hold _web_server_lock. Returns the new server, or None
+    when it could not start. On failure, _web_server_instance is None.
+    """
+    global _web_server_instance
+    assert _web_server_lock.locked(), "caller must hold _web_server_lock"
+    assert old is _web_server_instance, "old must be the published server"
+
+    _web_server_instance = None
+    if old is not None:
+        try:
+            # stop() joins the Hypercorn thread (up to 5s); run off-loop.
+            await asyncio.to_thread(old.stop)
+        except Exception as e:
+            _LOG.warning("Stop of old web server raised: %s", e)
+
+    # An old Hypercorn thread can still hold the port after stop() timed
+    # out. A new WebServer would clear the module globals that thread uses.
+    # On the Remote, the server also binds the legacy port.
+    ports = (
+        (WEB_SERVER_PORT,)
+        if is_external_mode()
+        else (WEB_SERVER_PORT, LEGACY_WEB_SERVER_PORT)
+    )
+    for port in ports:
+        if not await _wait_for_port_free(port):
+            _LOG.error(
+                "Port %d is still in use - not starting a new web server", port
+            )
+            return None
+
+    new = WebServer(remote_configs=_all_remote_configs)
+    new.start()
+    try:
+        ready = await _wait_for_web_server_ready(new)
+    except BaseException:
+        # Do not leave a started but unpublished server behind.
+        try:
+            await asyncio.to_thread(new.stop)
+        except Exception as e:
+            _LOG.warning("Stop of unpublished web server raised: %s", e)
+        raise
+    if not ready:
+        _LOG.error(
+            "Web server failed to start (running=%s, check logs for port conflicts)",
+            new.is_running,
+        )
+        try:
+            await asyncio.to_thread(new.stop)
+        except Exception as e:
+            _LOG.warning("Stop of failed web server raised: %s", e)
+        return None
+
+    _web_server_instance = new
+    _LOG.info("Web server started")
+    return new
+
+
+async def restart_web_server_locked(seen: WebServer | None) -> WebServer | None:
+    """Replace the published web server after a failed health check of seen.
+
+    The caller must hold _web_server_lock. If another path published a
+    different running server after seen was read, return that server and do
+    not restart. Otherwise return the new server, or None on failure.
+    """
+    assert _web_server_lock.locked(), "caller must hold _web_server_lock"
+    current = _web_server_instance
+    if current is not seen and current is not None and current.is_running:
+        _LOG.info("Another path started a new web server - no restart")
+        return current
+    restarted = await replace_web_server_locked(current)
+    if restarted is not None:
+        _LOG.info("Web server restarted")
+    return restarted
+
+
+class HealthCounter:
+    """Count failed /health checks in a row for one web server instance."""
+
+    __slots__ = ("_label", "_server", "failures")
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._server: WebServer | None = None
+        self.failures = 0
+
+    def reset(self) -> None:
+        """Forget the counted failures, for example when no check runs."""
+        self._server = None
+        self.failures = 0
+
+    async def needs_restart(self, ws: WebServer | None) -> bool:
+        """Probe ws and return True when it must be restarted.
+
+        A missing or stopped server needs a restart at once. A running server
+        needs one after HEALTH_FAILURES_BEFORE_RESTART failed /health checks
+        in a row. failures starts again at 0 when ws is a different instance
+        than in the last call. It is 0 after True and after a good check.
+        """
+        if ws is not self._server:
+            self._server = ws
+            self.failures = 0
+        if ws is None or not ws.is_running:
+            self.failures = 0
+            return True
+        if await web_server_reachable(ws.port):
+            self.failures = 0
+            return False
+        self.failures += 1
+        if self.failures < HEALTH_FAILURES_BEFORE_RESTART:
+            _LOG.warning(
+                "%s Web server did not answer on /health (%d/%d)",
+                self._label,
+                self.failures,
+                HEALTH_FAILURES_BEFORE_RESTART,
+            )
+            return False
+        self.failures = 0
+        return True
+
+
+async def stop_web_server_locked() -> None:
+    """Stop the published web server and mark it as not wanted.
+
+    The caller must hold _web_server_lock.
+    """
+    global _web_server_instance, _web_server_wanted
+    assert _web_server_lock.locked(), "caller must hold _web_server_lock"
+    _web_server_wanted = False
+    ws = _web_server_instance
+    _web_server_instance = None
+    if ws is not None:
+        try:
+            # stop() joins the Hypercorn thread (up to 5s); run off-loop.
+            await asyncio.to_thread(ws.stop)
+        except Exception as e:
+            _LOG.warning("Stop of web server raised: %s", e)
+            return
+        _LOG.info("Web server stopped")
 
 
 class IntegrationManagerDevice(PollingDevice):
@@ -113,16 +324,18 @@ class IntegrationManagerDevice(PollingDevice):
             api_key=device_config.api_key if device_config.api_key else None,
         )
 
-        # Web server instance
-        self._web_server: WebServer | None = None
+        # Failed /health checks in a row (owner, on-remote mode)
+        self._health = HealthCounter(f"[{self.log_id}]")
 
         # Track dock state
         self._is_docked: bool = False
         self._connected: bool = False
         self._connection_task: asyncio.Task[bool] | None = None
+        # Serializes connect-task creation with disconnect.
+        self._lifecycle_lock = asyncio.Lock()
 
         # Track if we're running in external/Docker mode
-        self._is_external: bool = False
+        self._is_external: bool = is_external_mode()
 
         # Poll counter for periodic version checking
         self._poll_count: int = 0
@@ -272,9 +485,20 @@ class IntegrationManagerDevice(PollingDevice):
         Wake/connect events can overlap while Wi-Fi is still recovering. Share
         one task so only one connection attempt and polling loop can run.
         """
-        if self._connection_task is None or self._connection_task.done():
-            self._connection_task = asyncio.create_task(self._connect_with_retry())
-        return await asyncio.shield(self._connection_task)
+        async with self._lifecycle_lock:
+            if self._connection_task is None or self._connection_task.done():
+                self._connection_task = asyncio.create_task(
+                    self._connect_with_retry()
+                )
+            task = self._connection_task
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # disconnect() cancelled the shared task, not this caller.
+            current = asyncio.current_task()
+            if task.cancelled() and current is not None and not current.cancelling():
+                return False
+            raise
 
     async def _connect_with_retry(self) -> bool:
         """Retry the full connection lifecycle with capped exponential backoff."""
@@ -363,7 +587,7 @@ class IntegrationManagerDevice(PollingDevice):
                             e,
                         )
                     except Exception as e:
-                        # This catches web server startup failures
+                        # Catches unexpected errors in the startup dock check
                         _LOG.error(
                             "[%s] Error during startup initialization: %s",
                             self.log_id,
@@ -391,42 +615,37 @@ class IntegrationManagerDevice(PollingDevice):
     async def disconnect(self) -> None:
         """Disconnect from the remote."""
         _LOG.debug("[%s] Disconnecting from remote", self.log_id)
-        global _web_server_instance
 
-        # Stop both delayed retries and in-flight connection tests before
-        # closing the client, so standby cannot restart the server or polling.
-        if self._connection_task and not self._connection_task.done():
-            self._connection_task.cancel()
-            try:
-                await self._connection_task
-            except asyncio.CancelledError:
-                pass
-        self._connection_task = None
+        async with self._lifecycle_lock:
+            # Stop both delayed retries and in-flight connection tests before
+            # closing the client, so standby cannot restart the server or polling.
+            if self._connection_task and not self._connection_task.done():
+                self._connection_task.cancel()
+                try:
+                    await self._connection_task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+            self._connection_task = None
 
-        set_remote_online(self.identifier, False)
+            set_remote_online(self.identifier, False)
 
-        # Only stop web server if:
-        # 1. We're running on the remote (not Docker), AND
-        # 2. We're the owner
-        # In Docker mode, web server should keep running even if this remote disconnects
-        if (
-            not self._is_external
-            and self._is_owner()
-            and self._web_server
-            and self._web_server.is_running
-        ):
-            # stop() joins the Hypercorn thread (up to 5s); run off-loop.
-            await asyncio.to_thread(self._web_server.stop)
-            self._web_server = None
-            _web_server_instance = None
-            _LOG.info("[%s] Web server stopped", self.log_id)
+            # Stop polling first, so a poll cannot start the web server again
+            # after it was stopped below.
+            await super().disconnect()
 
-        # Close API client
-        await self._client.close()
-        self._connected = False
+            # Only stop web server if:
+            # 1. We're running on the remote (not Docker), AND
+            # 2. We're the owner
+            # In Docker mode, web server should keep running even if this remote disconnects
+            if not self._is_external and self._is_owner():
+                async with _web_server_lock:
+                    await stop_web_server_locked()
 
-        # Let base class handle stopping the polling
-        await super().disconnect()
+            # Close API client
+            await self._client.close()
+            self._connected = False
 
     async def verify_connection(self) -> None:
         """
@@ -521,6 +740,12 @@ class IntegrationManagerDevice(PollingDevice):
                     # Remote just undocked - stop web server
                     await self._on_undocked()
 
+                # Per-poll restart probe, before the server-loop work of this
+                # poll. Server-loop work without a timeout can still hang a
+                # poll and so delay this check. External mode uses the
+                # driver-level watchdog instead (see driver._web_server_watchdog).
+                await self._check_web_server_health()
+
             # Use global web server instance for polling tasks
             # This allows all remotes to perform their checks even if they're not the owner
             web_server = _web_server_instance
@@ -551,34 +776,37 @@ class IntegrationManagerDevice(PollingDevice):
                 # Per-remote task: Scheduled backup for this remote
                 await self._check_scheduled_backup()
 
-            # Connectivity heartbeat + integration error states — runs every poll
-            if web_server and web_server.is_running:
-                if self._is_owner():
-                    # Owner handles ALL remotes — some (added via setup) have no polling device
-                    await web_server.run_on_server_loop(
-                        web_server.check_all_remote_connectivity()
-                    )
-                    await web_server.run_on_server_loop(
-                        web_server.check_all_error_states()
-                    )
-                else:
-                    await web_server.run_on_server_loop(
-                        web_server.check_connectivity(self.identifier)
-                    )
-                    await web_server.run_on_server_loop(
-                        web_server.check_error_states(self.identifier)
-                    )
-
-            # On-remote mode: per-poll restart probe. External mode uses
-            # the driver-level watchdog instead (see driver._web_server_watchdog).
-            if not self._is_external:
-                await self._check_web_server_health()
-            if not web_server or not web_server.is_running:
+            # Connectivity heartbeat + integration error states. Skipped while
+            # this device's health check (on-remote) counts a /health failure,
+            # so a hung server loop cannot delay the next health check.
+            if web_server and web_server.is_running and not self._health.failures:
+                async with asyncio.timeout(SERVER_LOOP_TIMEOUT):
+                    if self._is_owner():
+                        # Owner handles ALL remotes — some (added via setup) have no polling device
+                        await web_server.run_on_server_loop(
+                            web_server.check_all_remote_connectivity()
+                        )
+                        await web_server.run_on_server_loop(
+                            web_server.check_all_error_states()
+                        )
+                    else:
+                        await web_server.run_on_server_loop(
+                            web_server.check_connectivity(self.identifier)
+                        )
+                        await web_server.run_on_server_loop(
+                            web_server.check_error_states(self.identifier)
+                        )
+            else:
                 invalidate_integration_status(self.identifier)
 
         except RemoteAPIError as e:
             invalidate_integration_status(self.identifier)
             _LOG.warning("[%s] Failed to poll power status: %s", self.log_id, e)
+        except (TimeoutError, RuntimeError) as e:
+            # Timeouts and RuntimeError, for example when the server loop stops
+            # during an operation.
+            invalidate_integration_status(self.identifier)
+            _LOG.warning("[%s] Poll failed: %r", self.log_id, e)
         finally:
             self.push_update()
 
@@ -586,120 +814,84 @@ class IntegrationManagerDevice(PollingDevice):
         """Handle remote being docked/charging - start web server if owner."""
         _LOG.info("[%s] Remote charging started", self.log_id)
 
-        global _web_server_instance
-
         try:
-            # In external mode, check if web server is already running globally
-            if (
-                self._is_external
-                and _web_server_instance
-                and _web_server_instance.is_running
-            ):
-                _LOG.info(
-                    "[%s] Web server already running in external mode - reusing",
-                    self.log_id,
-                )
-                # Set local reference to global instance
-                self._web_server = _web_server_instance
-                await self._run_initial_integration_checks()
-                return
-
-            # In remote mode, only the owner (first in config) starts the web server
-            if not self._is_external and not self._is_owner():
-                _LOG.info(
-                    "[%s] Skipping web server start - not owner (owner is %s)",
-                    self.log_id,
-                    _all_remote_configs[0].identifier
-                    if _all_remote_configs
-                    else "unknown",
-                )
-                return
-
-            if self._is_external:
-                _LOG.info("[%s] Starting web server in Docker mode", self.log_id)
-            else:
-                _LOG.info(
-                    "[%s] Starting web server as owner (first remote in config)",
-                    self.log_id,
-                )
-
-            if self._web_server is None:
-                # Pass all registered remote configs to WebServer
-                self._web_server = WebServer(
-                    remote_configs=_all_remote_configs,
-                )
-            else:
-                # Web server already exists - reload with updated remote configs
-                # This happens when a new remote is added through setup
-                _LOG.info(
-                    "[%s] Reloading web server with updated remote configs", self.log_id
-                )
-                self._web_server.reload_remotes(_all_remote_configs)
-
-            if not self._web_server.is_running:
-                self._web_server.start()
-
-                # Poll for actual port bind. WebServer.start() flips is_running
-                # True before Hypercorn binds the listening socket, so a plain
-                # flag check can publish a not-yet-listening instance.
-                bound = False
-                for _ in range(25):
-                    await asyncio.sleep(0.2)
-                    if not self._web_server.is_running:
-                        break
-                    if await _async_port_in_use(self._web_server.port):
-                        bound = True
-                        break
-
-                if bound:
-                    _LOG.info("[%s] Web server started successfully", self.log_id)
-                    # Publish global reference once the bind is confirmed.
-                    _web_server_instance = self._web_server
-                    await self._run_initial_integration_checks()
-                else:
-                    _LOG.error(
-                        "[%s] Web server failed to start (check logs for port conflicts)",
-                        self.log_id,
-                    )
-                    try:
-                        # stop() joins the Hypercorn thread; run off-loop.
-                        await asyncio.to_thread(self._web_server.stop)
-                    except Exception as e:
-                        _LOG.warning(
-                            "[%s] Stop of failed web server raised: %s", self.log_id, e
-                        )
-                    self._web_server = None
-            else:
-                # Already running (e.g., reloaded). Ensure global points to it.
-                _web_server_instance = self._web_server
+            async with _web_server_lock:
+                run_checks = await self._start_web_server()
         except Exception as e:
             _LOG.error(
                 "[%s] Failed to start web server: %s", self.log_id, e, exc_info=True
             )
-            self._web_server = None
+            return
+
+        # Runs without the lock: the checks can take a long time.
+        if run_checks:
+            await self._run_initial_integration_checks()
+
+    async def _start_web_server(self) -> bool:
+        """Start or reuse the web server. Caller holds _web_server_lock.
+
+        Returns True when the initial integration checks should run.
+        """
+        global _web_server_wanted
+        assert _web_server_lock.locked(), "caller must hold _web_server_lock"
+
+        # In remote mode, only the owner (first in config) starts the web server
+        if not self._is_external and not self._is_owner():
+            _LOG.info(
+                "[%s] Skipping web server start - not owner (owner is %s)",
+                self.log_id,
+                _all_remote_configs[0].identifier
+                if _all_remote_configs
+                else "unknown",
+            )
+            return False
+
+        _web_server_wanted = True
+        current = _web_server_instance
+        if current is not None and current.is_running:
+            if self._is_external:
+                _LOG.info(
+                    "[%s] Web server already running in external mode - reusing",
+                    self.log_id,
+                )
+                return True
+            # Server already runs (for example after setup added a remote):
+            # reload remote configs.
+            _LOG.info(
+                "[%s] Reloading web server with updated remote configs", self.log_id
+            )
+            current.reload_remotes(_all_remote_configs)
+            return False
+
+        if self._is_external:
+            _LOG.info("[%s] Starting web server in Docker mode", self.log_id)
+        else:
+            _LOG.info(
+                "[%s] Starting web server as owner (first remote in config)",
+                self.log_id,
+            )
+        return await replace_web_server_locked(current) is not None
 
     async def _run_initial_integration_checks(self) -> None:
         """Trigger per-remote startup checks once the web server is available."""
-        if not self._web_server:
+        # Keep one reference: another path can replace the server meanwhile.
+        ws = _web_server_instance
+        if not ws:
             return
 
         _LOG.info("[%s] Triggering initial integration checks...", self.log_id)
         try:
             # Per-remote: Check for version updates
-            await self._web_server.run_on_server_loop(
-                self._web_server.refresh_integration_versions(self.identifier)
+            await ws.run_on_server_loop(
+                ws.refresh_integration_versions(self.identifier)
             )
             # Per-remote: Check for new integrations in registry
-            await self._web_server.run_on_server_loop(
-                self._web_server.check_new_integrations(self.identifier)
-            )
+            await ws.run_on_server_loop(ws.check_new_integrations(self.identifier))
             # Per-remote: Check for orphaned entities in activities
-            await self._web_server.run_on_server_loop(
-                self._web_server.check_orphaned_entities(self.identifier)
-            )
+            await ws.run_on_server_loop(ws.check_orphaned_entities(self.identifier))
             # Shared (owner only): Check for new system messages from GitHub
             if self._is_owner():
-                self._web_server.check_system_messages()
+                ws.check_system_messages()
             _LOG.info("[%s] Initial integration checks complete", self.log_id)
         except Exception as e:
             _LOG.warning(
@@ -708,8 +900,6 @@ class IntegrationManagerDevice(PollingDevice):
 
     async def _on_undocked(self) -> None:
         """Handle remote being undocked/unplugged - conditionally stop web server."""
-        global _web_server_instance
-
         # In Docker mode, this should never be called, but add safety check
         if self._is_external:
             _LOG.debug(
@@ -731,13 +921,9 @@ class IntegrationManagerDevice(PollingDevice):
         _LOG.info("[%s] Remote on battery", self.log_id)
 
         # Only stop web server if we're the owner
-        if self._is_owner() and self._web_server and self._web_server.is_running:
-            # stop() joins the Hypercorn thread (up to 5s); run off-loop.
-            await asyncio.to_thread(self._web_server.stop)
-            _LOG.info("[%s] Web server stopped", self.log_id)
-            # Clear references so _on_docked() creates a fresh server on reconnect
-            self._web_server = None
-            _web_server_instance = None
+        if self._is_owner():
+            async with _web_server_lock:
+                await stop_web_server_locked()
 
     async def _check_integration_versions(self) -> None:
         """
@@ -962,103 +1148,40 @@ class IntegrationManagerDevice(PollingDevice):
 
     async def _check_web_server_health(self) -> None:
         """
-        Check if the web server is healthy and restart if needed.
+        Restart the web server if it should be running but does not respond.
 
-        This verifies that the web server is actually accessible when it should be running.
-        If the server is supposed to be running but is not responding, it performs cleanup
-        and restarts the server.
-
-        Called during each poll cycle when the web server should be active.
-        On-remote mode only — external mode uses the driver-level watchdog.
+        Called during each poll cycle. A missing or stopped server is
+        restarted at once. A running server is restarted after
+        HEALTH_FAILURES_BEFORE_RESTART failed /health requests in a row, so
+        a short busy period does not stop an install or backup. On-remote
+        mode only; external mode uses the driver-level watchdog.
         """
-        global _web_server_instance
+        # Only the web server owner performs health checks. Each early return
+        # resets the count, so an old failure does not make the poll skip work.
+        if self._is_external or not self._is_owner() or not _web_server_wanted:
+            self._health.reset()
+            return
 
-        # Use global web server instance
+        if not self._is_docked and Settings.load(self.identifier).shutdown_on_battery:
+            self._health.reset()
+            return  # Server should not be running
+
         web_server = _web_server_instance
-
-        # Only the web server owner should perform health checks
-        if not self._is_owner() or not web_server or not web_server.is_running:
+        if not await self._health.needs_restart(web_server):
             return
 
-        # Determine if web server should actually be running based on current conditions
-        should_be_running = False
-
-        if self._is_docked:
-            # Docked - always running
-            should_be_running = True
-        elif not Settings.load(self.identifier).shutdown_on_battery:
-            # On battery but configured to keep running
-            should_be_running = True
-
-        if not should_be_running:
-            return  # Server should not be running, skip health check
-
-        # Test if server is actually accessible
-        if await _async_port_in_use(WEB_SERVER_PORT, timeout=2.0):
-            return
-
-        # Server is not accessible but should be running
         _LOG.warning(
             "[%s] Web server should be running but is not accessible on port %d - attempting restart",
             self.log_id,
             WEB_SERVER_PORT,
         )
 
-        # Server is not healthy - perform cleanup and restart
         try:
-            # Stop the current server instance (cleanup)
-            if web_server:
-                try:
-                    # stop() joins the Hypercorn thread (up to 5s); run off-loop.
-                    await asyncio.to_thread(web_server.stop)
-                except Exception as e:
-                    _LOG.warning(
-                        "[%s] Error stopping unhealthy web server: %s", self.log_id, e
-                    )
-
-            await asyncio.sleep(1)
-
-            # Create new server instance
-            new_server = WebServer(
-                remote_configs=_all_remote_configs,
-            )
-
-            # Start the server
-            new_server.start()
-
-            # Poll for actual port bind. _running flips True before Hypercorn
-            # binds, so trust only a successful TCP connect.
-            bound = False
-            for _ in range(25):
-                await asyncio.sleep(0.2)
-                if not new_server.is_running:
-                    break
-                if await _async_port_in_use(new_server.port):
-                    bound = True
-                    break
-
-            if bound:
-                _LOG.info(
-                    "[%s] Web server successfully restarted after health check failure",
-                    self.log_id,
-                )
-                # Update both global and local references
-                _web_server_instance = new_server
-                self._web_server = new_server
-            else:
-                _LOG.error(
-                    "[%s] Web server failed to restart after health check failure",
-                    self.log_id,
-                )
-                try:
-                    await asyncio.to_thread(new_server.stop)
-                except Exception as e:
-                    _LOG.warning(
-                        "[%s] Stop of failed web server raised: %s", self.log_id, e
-                    )
-                _web_server_instance = None
-                self._web_server = None
-
+            async with _web_server_lock:
+                # disconnect() or undock can stop the server while this check ran.
+                if not _web_server_wanted:
+                    return
+                await restart_web_server_locked(web_server)
         except Exception as e:
             _LOG.error(
                 "[%s] Failed to restart web server during health check: %s",
@@ -1066,8 +1189,6 @@ class IntegrationManagerDevice(PollingDevice):
                 e,
                 exc_info=True,
             )
-            _web_server_instance = None
-            self._web_server = None
 
     # =========================================================================
     # Command Handling
