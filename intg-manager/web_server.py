@@ -93,7 +93,7 @@ from bundle_service import (
 )
 from setup_presenter import SetupPresenter, setup_api_error
 from unfurled import Remote
-from unfurled.helpers.exceptions import SetupNotFound, UnfurledError
+from unfurled.helpers.exceptions import HTTPError, SetupNotFound, UnfurledError
 
 _LOG = logging.getLogger(__name__)
 
@@ -1571,7 +1571,7 @@ async def _get_installed_integrations(
     configured_driver_ids = set()
 
     complete_scan = True
-    # First, get all configured instances
+    # Get configured instances and installed drivers
     instances_result: list[Any] | BaseException
     drivers_result: list[Any] | BaseException
     instances_result, drivers_result = await asyncio.gather(
@@ -1807,21 +1807,20 @@ async def _get_installed_integrations(
 
         integrations.append(info)
 
-    if remote_id:
-        if complete_scan:
-            set_integration_status(
-                remote_id,
-                updates=sum(bool(item.update_available) for item in integrations),
-                errors=sum(
-                    "ERROR" in (item.state or "").upper()
-                    or (item.state or "").upper() == "DISCONNECTED"
-                    for item in integrations
-                ),
-            )
-        # Check after publishing: set_remote_online(False) can run on another
-        # thread at any time and marks the flag before it invalidates.
-        if not complete_scan or not is_remote_online(remote_id):
-            invalidate_integration_status(remote_id)
+    if complete_scan:
+        set_integration_status(
+            remote_id,
+            updates=sum(bool(item.update_available) for item in integrations),
+            errors=sum(
+                "ERROR" in (item.state or "").upper()
+                or (item.state or "").upper() == "DISCONNECTED"
+                for item in integrations
+            ),
+        )
+    # Check after publishing: set_remote_online(False) can run on another
+    # thread at any time and marks the flag before it invalidates.
+    if not complete_scan or not is_remote_online(remote_id):
+        invalidate_integration_status(remote_id)
     return integrations
 
 
@@ -4303,9 +4302,11 @@ async def api_v1_system_update_status():
                     )
                 }
             )
+        _LOG.warning("[%s] Firmware update status failed: %s", remote_id, e)
         await _stop_firmware_update_websocket(remote_id, client)
         return _api_error("firmware_status_failed", str(e), 502)
     except UnfurledError as e:
+        _LOG.warning("[%s] Firmware update status failed: %s", remote_id, e)
         await _stop_firmware_update_websocket(remote_id, client)
         return _api_error("firmware_status_failed", str(e), 502)
 
@@ -5304,6 +5305,7 @@ class WebServer:
 
         client = _remote_clients.get(remote_id)
         if not client:
+            invalidate_integration_status(remote_id)
             return
 
         try:

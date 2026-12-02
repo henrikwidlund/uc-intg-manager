@@ -14,7 +14,7 @@ import os
 
 import ucapi
 import device as _device_module
-from const import RemoteConfig, is_external_mode
+from const import WEB_SERVER_PORT, RemoteConfig, is_external_mode
 from data_migration import migrate
 from device import IntegrationManagerDevice, _all_remote_configs
 from discover import ManagerDiscovery
@@ -26,6 +26,27 @@ from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, get_config
 from web_server import is_remote_online
 
 _LOG = logging.getLogger("driver")
+
+# Loggers set to UC_LOG_LEVEL at startup: every module logger plus unfurled.
+LOGGER_NAMES = (
+    "backup_service",
+    "bundle_service",
+    "const",
+    "data_migration",
+    "device",
+    "driver",
+    "github_api",
+    "integration_service",
+    "manager_webview",
+    "notification_manager",
+    "notification_service",
+    "notification_settings",
+    "setup",
+    "sync_api",
+    "system_messages",
+    "unfurled",
+    "web_server",
+)
 
 
 def _remote_id_from_ws(websocket) -> str | None:
@@ -180,9 +201,10 @@ async def _web_server_watchdog(interval: float = 30) -> None:
             ws = _device_module._web_server_instance
             if await health.needs_restart(ws):
                 _LOG.warning(
-                    "Watchdog: web server unhealthy (instance=%s, running=%s) - restarting",
-                    "present" if ws else "missing",
+                    "Watchdog: web server unhealthy (instance=%s, running=%s, port=%d) - restarting",
+                    "present" if ws is not None else "missing",
                     getattr(ws, "is_running", False),
+                    ws.port if ws is not None else WEB_SERVER_PORT,
                 )
                 async with _device_module._web_server_lock:
                     ws = await _device_module.restart_web_server_locked(ws)
@@ -217,15 +239,8 @@ async def main():
 
     # Configure logging level from environment variable
     level = os.getenv("UC_LOG_LEVEL", "DEBUG").upper()
-    logging.getLogger("driver").setLevel(level)
-    logging.getLogger("device").setLevel(level)
-    logging.getLogger("setup").setLevel(level)
-    logging.getLogger("web_server").setLevel(level)
-    logging.getLogger("unfurled").setLevel(level)
-    logging.getLogger("github_api").setLevel(level)
-    logging.getLogger("integration_service").setLevel(level)
-    logging.getLogger("data_migration").setLevel(level)
-    logging.getLogger("backup_service").setLevel(level)
+    for name in LOGGER_NAMES:
+        logging.getLogger(name).setLevel(level)
 
     # Force migration to v2.0 format if needed
     # This ensures all subsequent code can assume v2.0 structure

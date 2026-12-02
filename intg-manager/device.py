@@ -541,8 +541,6 @@ class IntegrationManagerDevice(PollingDevice):
                 set_remote_online(self.identifier, True)
                 _LOG.info("[%s] Connected to remote", self.log_id)
 
-                # Check if we're running in external mode
-                self._is_external = is_external_mode()
                 config_home = os.getenv("UC_CONFIG_HOME", "")
 
                 if self._is_external:
@@ -811,7 +809,13 @@ class IntegrationManagerDevice(PollingDevice):
             self.push_update()
 
     async def _on_docked(self) -> None:
-        """Handle remote being docked/charging - start web server if owner."""
+        """Start or reuse the web server.
+
+        Called when the remote starts charging, at connect in external mode,
+        and at connect on battery when shutdown_on_battery is off. In
+        on-remote mode only the owner starts it; in external mode any
+        device does.
+        """
         _LOG.info("[%s] Remote charging started", self.log_id)
 
         try:
@@ -1171,9 +1175,11 @@ class IntegrationManagerDevice(PollingDevice):
             return
 
         _LOG.warning(
-            "[%s] Web server should be running but is not accessible on port %d - attempting restart",
+            "[%s] Web server unhealthy (instance=%s, running=%s, port=%d) - restarting",
             self.log_id,
-            WEB_SERVER_PORT,
+            "present" if web_server is not None else "missing",
+            getattr(web_server, "is_running", False),
+            web_server.port if web_server is not None else WEB_SERVER_PORT,
         )
 
         try:

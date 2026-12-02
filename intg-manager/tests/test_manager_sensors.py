@@ -139,6 +139,14 @@ def test_missing_client_does_not_publish_a_zero(remote_id, monkeypatch):
     assert get_integration_status(remote_id).state == sensor.States.UNAVAILABLE
 
 
+def test_background_check_without_client_invalidates_counts(remote_id, monkeypatch):
+    monkeypatch.setattr(ws, "_remote_clients", {})
+    monkeypatch.setitem(ws._remote_online, remote_id, True)
+    set_integration_status(remote_id, 3, 2)
+    asyncio.run(object.__new__(ws.WebServer).check_error_states(remote_id))
+    assert get_integration_status(remote_id).state == sensor.States.UNAVAILABLE
+
+
 def test_sensor_registration_push_updates_and_remote_isolation():
     async def run():
         driver = IntegrationManagerDriver(
