@@ -198,30 +198,27 @@ def test_bootstrapper_and_legacy_reinstall_paths_are_removed():
     assert not (ROOT / "dev" / "build-install-bootstrapper.sh").exists()
 
 
-def test_shared_build_workflow_uses_versioned_reference_and_configures_manager_checks():
+def test_release_workflow_builds_only_the_manager_and_packages_its_icon():
     workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
-    # Build commands and release policy belong to the shared workflow's tests.
-    # This repository owns the versioned caller and its integration-specific inputs.
-    assert re.search(
-        r"^\s+uses: JackJPowell/uc-intg-build/\.github/workflows/build\.yml@(?:[0-9a-f]{40}|v[0-9]+(?:\.[0-9]+){0,2})(?:\s+#.*)?$",
-        workflow,
-        re.MULTILINE,
-    )
-    assert "build-frontend: true" in workflow
-    assert "frontend-directory: ui" in workflow
-    # Omitted run-tests uses the shared workflow's auto mode and ci.test-group.
-    assert not re.search(r'^\s+run-tests: [\'"]?false[\'"]?$', workflow, re.MULTILINE)
+    manifest = json.loads((ROOT / "driver.json").read_text(encoding="utf-8"))
+    icon = manifest["icon"].removeprefix("custom:")
+    assert "intg-bootstrapper" not in workflow
+    assert f"intg-manager/static/img/{icon}" in workflow
+    assert f"artifacts/{icon}" in workflow
+    assert "intg-${INTG_NAME}/templates:templates" not in workflow
+    assert "\n  docker:\n" in workflow
+    assert "npm --prefix ui run build" in workflow
+    assert "uv run --locked --group dev pytest intg-manager/tests -q" in workflow
+    assert "uv run --locked --no-dev --group build pyinstaller" in workflow
+    assert '"90 x 90"' in workflow
 
 
-def test_shared_build_workflow_uses_standard_release_triggers_and_defaults():
+def test_prerelease_images_do_not_move_the_latest_tag():
     workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
-    assert "workflow_dispatch:" in workflow
-    assert re.search(r'^\s+push:\s*\n\s+tags: \[[\'"]v\*[\'"]\]', workflow, re.MULTILINE)
-    # Repository naming and conventional source paths provide these defaults.
-    assert not re.search(r"^\s+(integration-name|entrypoint):", workflow, re.MULTILINE)
-    assert (ROOT / "intg-manager" / "driver.py").is_file()
-    assert not re.search(r'^\s+dry-run: [\'"]?true[\'"]?$', workflow, re.MULTILINE)
-    assert not re.search(r'^\s+publish-docker: [\'"]?false[\'"]?$', workflow, re.MULTILINE)
+    metadata = (ROOT / "dev" / "release-metadata.sh").read_text(encoding="utf-8")
+    assert 'if [[ "${VERSION%%+*}" == *-* ]]; then' in metadata
+    assert "prerelease: ${{ needs.build.outputs.prerelease }}" in workflow
+    assert "type=raw,value=latest,enable=${{ env.IS_PRERELEASE != 'true' }}" in workflow
 
 
 def test_shared_build_config_packages_the_spa_and_manifest_icon():
@@ -331,6 +328,7 @@ def test_self_update_keeps_the_stable_driver_identity_and_reconnects_the_spa():
     driver = json.loads((ROOT / "driver.json").read_text(encoding="utf-8"))
     driver_source = (ROOT / "intg-manager" / "driver.py").read_text(encoding="utf-8")
     hook = (ROOT / "git-hooks" / "pre-push").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
     server = SERVER.read_text(encoding="utf-8")
     api = (ROOT / "ui" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
     collection = (ROOT / "ui" / "src" / "components" / "IntegrationCollection.tsx").read_text(encoding="utf-8")
@@ -338,6 +336,7 @@ def test_self_update_keeps_the_stable_driver_identity_and_reconnects_the_spa():
     assert driver["driver_id"] == "intg_manager_driver"
     assert f'driver_id="{driver["driver_id"]}"' in driver_source
     assert '"_dev"' in hook
+    assert '"_dev"' in workflow
     assert '"selfUpdate": management == "self_managed"' in server
     assert "'/self-update/inplace'" in api
     assert "api.managerHealth() === 'OK'" in collection
