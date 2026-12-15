@@ -11,8 +11,11 @@ the driver, sets up logging, and starts the integration API.
 import asyncio
 import logging
 import os
+from typing import Any
 
 import ucapi
+from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, get_config_path
+
 import device as _device_module
 from const import WEB_SERVER_PORT, RemoteConfig, is_external_mode
 from data_migration import migrate
@@ -22,7 +25,6 @@ from log_handler import setup_log_handler
 from manager_sensor import IntegrationsWithErrorsSensor, UpdatesAvailableSensor
 from manager_webview import IntegrationManagerWebView
 from setup import RemoteSetupFlow
-from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, get_config_path
 from web_server import is_remote_online
 
 _LOG = logging.getLogger("driver")
@@ -49,7 +51,7 @@ LOGGER_NAMES = (
 )
 
 
-def _remote_id_from_ws(websocket) -> str | None:
+def _remote_id_from_ws(websocket: Any) -> str | None:
     """Identifier of the configured remote whose IP matches the WebSocket peer."""
     if not websocket or not getattr(websocket, "remote_address", None):
         return None
@@ -108,7 +110,7 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             if isinstance(result, BaseException):
                 _LOG.warning("[%s] Reconcile raised: %r", did, result)
 
-    async def on_r2_connect_cmd(self, websocket=None) -> None:
+    async def on_r2_connect_cmd(self, websocket: Any = None) -> None:
         """Connect the originating remote, or reconcile by probe if unmappable."""
         # DeviceState is set once and never flipped back: in external mode
         # the host is reachable while the process is alive, and the state
@@ -120,13 +122,11 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             _LOG.debug("Connect command from %s", rid)
             self._loop.create_task(device.connect())
         else:
-            _LOG.debug(
-                "Connect command without identifiable source - reconciling by probe"
-            )
+            _LOG.debug("Connect command without identifiable source - reconciling by probe")
             self._loop.create_task(self._reconcile_devices_from_probe())
         self._loop.create_task(self._recheck_all_connectivity(delay=3))
 
-    async def on_r2_disconnect_cmd(self, websocket=None) -> None:
+    async def on_r2_disconnect_cmd(self, websocket: Any = None) -> None:
         """Disconnect the originating remote, or reconcile by probe if unmappable."""
         rid = _remote_id_from_ws(websocket)
         device = self._device_instances.get(rid) if rid else None
@@ -134,12 +134,10 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             _LOG.debug("Disconnect command from %s", rid)
             self._loop.create_task(device.disconnect())
             return
-        _LOG.debug(
-            "Disconnect command without identifiable source - reconciling by probe"
-        )
+        _LOG.debug("Disconnect command without identifiable source - reconciling by probe")
         self._loop.create_task(self._reconcile_devices_from_probe())
 
-    async def on_r2_enter_standby(self, websocket=None) -> None:
+    async def on_r2_enter_standby(self, websocket: Any = None) -> None:
         """Disconnect the remote that entered standby, or reconcile by probe."""
         rid = _remote_id_from_ws(websocket)
         device = self._device_instances.get(rid) if rid else None
@@ -147,12 +145,10 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             _LOG.debug("Enter standby from %s", rid)
             self._loop.create_task(device.disconnect())
             return
-        _LOG.debug(
-            "Enter standby without identifiable source - reconciling by probe"
-        )
+        _LOG.debug("Enter standby without identifiable source - reconciling by probe")
         self._loop.create_task(self._reconcile_devices_from_probe())
 
-    async def on_r2_exit_standby(self, websocket=None) -> None:
+    async def on_r2_exit_standby(self, websocket: Any = None) -> None:
         """Reconnect the originating remote, or reconcile by probe if unmappable."""
         rid = _remote_id_from_ws(websocket)
         device = self._device_instances.get(rid) if rid else None
@@ -160,9 +156,7 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
             _LOG.debug("Exit standby from %s", rid)
             self._loop.create_task(device.connect())
         else:
-            _LOG.debug(
-                "Exit standby without identifiable source - reconciling by probe"
-            )
+            _LOG.debug("Exit standby without identifiable source - reconciling by probe")
             self._loop.create_task(self._reconcile_devices_from_probe())
         self._loop.create_task(self._recheck_all_connectivity(delay=3))
 
@@ -171,9 +165,7 @@ class IntegrationManagerDriver(BaseIntegrationDriver):
         await asyncio.sleep(delay)
         ws = _device_module._web_server_instance
         if ws and ws.is_running:
-            _LOG.debug(
-                "Rechecking connectivity for all remotes after connect/exit-standby"
-            )
+            _LOG.debug("Rechecking connectivity for all remotes after connect/exit-standby")
             try:
                 await ws.run_on_server_loop(ws.check_all_remote_connectivity(force=True))
             except Exception as e:
@@ -227,7 +219,7 @@ async def _web_server_watchdog(interval: float = 30) -> None:
         await asyncio.sleep(interval)
 
 
-async def main():
+async def main() -> None:
     """Start the Integration Manager driver."""
     logging.basicConfig(
         format="%(asctime)s.%(msecs)03d %(levelname)s:%(name)s:%(message)s",
@@ -279,18 +271,14 @@ async def main():
                     # published a running instance. Constructing another
                     # WebServer here would clear shared module globals out
                     # from under the live server thread.
-                    _LOG.info(
-                        "External mode detected at boot - web server already running, reusing"
-                    )
+                    _LOG.info("External mode detected at boot - web server already running, reusing")
                 else:
                     _LOG.info(
                         "External mode detected at boot - starting web server with %d configured remote(s)",
                         len(_all_remote_configs),
                     )
                     if await _device_module.replace_web_server_locked(existing) is None:
-                        _LOG.error(
-                            "External mode boot: web server failed to start - watchdog will retry"
-                        )
+                        _LOG.error("External mode boot: web server failed to start - watchdog will retry")
         else:
             # No remotes yet; watchdog brings the server up after setup.
             _LOG.info(

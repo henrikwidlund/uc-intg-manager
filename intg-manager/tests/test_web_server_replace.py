@@ -53,9 +53,7 @@ def test_replace_requires_the_lock(fake_server):
 
 
 def test_replace_stops_old_and_publishes_new(fake_server, monkeypatch):
-    monkeypatch.setattr(
-        device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True))
     old = FakeServer()
     old.is_running = True
     device_module._web_server_instance = old
@@ -83,9 +81,7 @@ def test_replace_does_not_start_while_port_is_held(fake_server, monkeypatch):
 
 
 def test_replace_stops_server_that_failed_to_get_ready(fake_server, monkeypatch):
-    monkeypatch.setattr(
-        device_module, "_wait_for_web_server_ready", AsyncMock(return_value=False)
-    )
+    monkeypatch.setattr(device_module, "_wait_for_web_server_ready", AsyncMock(return_value=False))
 
     async def run():
         async with device_module._web_server_lock:
@@ -266,9 +262,7 @@ def test_health_check_starts_missing_server(fake_server, owner_device, monkeypat
     replace.assert_awaited_once_with(None)
 
 
-def test_health_check_skips_when_server_was_replaced(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_skips_when_server_was_replaced(fake_server, owner_device, monkeypatch):
     stale = FakeServer()
     fresh = FakeServer()
     fresh.is_running = True
@@ -290,9 +284,7 @@ def test_health_check_skips_when_server_was_replaced(
     replace.assert_not_awaited()
 
 
-def test_health_check_replaces_new_server_that_is_not_running(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_replaces_new_server_that_is_not_running(fake_server, owner_device, monkeypatch):
     stale = FakeServer()
     stale.is_running = True
     stopped = FakeServer()
@@ -312,9 +304,7 @@ def test_health_check_replaces_new_server_that_is_not_running(
     replace.assert_awaited_once_with(stopped)
 
 
-def test_health_check_restarts_only_after_repeated_failures(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_restarts_only_after_repeated_failures(fake_server, owner_device, monkeypatch):
     running = FakeServer()
     running.is_running = True
     device_module._web_server_instance = running
@@ -379,9 +369,7 @@ def test_external_disconnect_before_connect_keeps_server(fake_server, monkeypatc
     monkeypatch.setenv("UC_INTG_MANAGER_EXTERNAL", "1")
     monkeypatch.setattr(device_module, "set_remote_online", Mock())
     monkeypatch.setattr(device_module, "register_remote_config", Mock())
-    monkeypatch.setattr(
-        IntegrationManagerDevice, "_ensure_remote_in_manager_json", Mock()
-    )
+    monkeypatch.setattr(IntegrationManagerDevice, "_ensure_remote_in_manager_json", Mock())
     monkeypatch.setattr(IntegrationManagerDevice, "_is_owner", lambda self: True)
     running = FakeServer()
     running.is_running = True
@@ -447,9 +435,7 @@ def _new_device(monkeypatch, external: bool):
     monkeypatch.setenv("UC_INTG_MANAGER_EXTERNAL", "1" if external else "0")
     monkeypatch.setattr(device_module, "set_remote_online", Mock())
     monkeypatch.setattr(device_module, "register_remote_config", Mock())
-    monkeypatch.setattr(
-        IntegrationManagerDevice, "_ensure_remote_in_manager_json", Mock()
-    )
+    monkeypatch.setattr(IntegrationManagerDevice, "_ensure_remote_in_manager_json", Mock())
     monkeypatch.setattr(IntegrationManagerDevice, "_is_owner", lambda self: True)
     config = RemoteConfig(identifier="r1", name="Remote", address="192.0.2.1")
     return IntegrationManagerDevice(config, asyncio.get_running_loop())
@@ -496,12 +482,8 @@ def test_on_remote_disconnect_stops_polling_then_server(fake_server, monkeypatch
     assert device_module._web_server_wanted is False
 
 
-@pytest.mark.parametrize(
-    "error", [TimeoutError(), RuntimeError("Web server stopped during operation")]
-)
-def test_poll_server_loop_error_invalidates_status(
-    fake_server, monkeypatch, caplog, error
-):
+@pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("Web server stopped during operation")])
+def test_poll_server_loop_error_invalidates_status(fake_server, monkeypatch, caplog, error):
     invalidate = Mock()
     monkeypatch.setattr(device_module, "invalidate_integration_status", invalidate)
     running = FakeServer()
@@ -518,10 +500,7 @@ def test_poll_server_loop_error_invalidates_status(
 
     asyncio.run(run())
     invalidate.assert_called_once_with("r1")
-    assert any(
-        r.levelno == logging.WARNING and "Poll failed" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Poll failed" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -543,9 +522,7 @@ def test_replace_waits_for_ports_by_mode(fake_server, monkeypatch, external, por
         return True
 
     monkeypatch.setattr(device_module, "_wait_for_port_free", port_free)
-    monkeypatch.setattr(
-        device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True))
 
     async def run():
         async with device_module._web_server_lock:
@@ -570,9 +547,7 @@ def test_web_server_reachable_checks_status_and_body(status, body, expected):
 
     async def health(_request):
         raw = body if isinstance(body, bytes) else body.encode()
-        return web.Response(
-            status=status, body=raw, content_type="text/plain", charset="utf-8"
-        )
+        return web.Response(status=status, body=raw, content_type="text/plain", charset="utf-8")
 
     async def run():
         app = web.Application()
@@ -652,16 +627,12 @@ def test_poll_server_loop_hang_times_out_and_invalidates(fake_server, monkeypatc
     invalidate.assert_called_once_with("r1")
 
 
-def test_health_check_skips_on_battery_with_shutdown_on(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_skips_on_battery_with_shutdown_on(fake_server, owner_device, monkeypatch):
     from device import IntegrationManagerDevice
 
     owner_device._is_docked = False
     monkeypatch.setattr(IntegrationManagerDevice, "identifier", "r1")
-    monkeypatch.setattr(
-        device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True))
-    )
+    monkeypatch.setattr(device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True)))
     replace = AsyncMock()
     monkeypatch.setattr(device_module, "replace_web_server_locked", replace)
 
@@ -669,12 +640,8 @@ def test_health_check_skips_on_battery_with_shutdown_on(
     replace.assert_not_awaited()
 
 
-def test_undock_with_shutdown_on_stops_server_and_clears_wanted(
-    fake_server, monkeypatch
-):
-    monkeypatch.setattr(
-        device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True))
-    )
+def test_undock_with_shutdown_on_stops_server_and_clears_wanted(fake_server, monkeypatch):
+    monkeypatch.setattr(device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True)))
     monkeypatch.setattr(device_module, "_web_server_wanted", True)
     running = FakeServer()
     running.is_running = True
@@ -691,9 +658,7 @@ def test_undock_with_shutdown_on_stops_server_and_clears_wanted(
 
 
 def _check(counter, ws, reachable, monkeypatch):
-    monkeypatch.setattr(
-        device_module, "web_server_reachable", AsyncMock(return_value=reachable)
-    )
+    monkeypatch.setattr(device_module, "web_server_reachable", AsyncMock(return_value=reachable))
     return asyncio.run(counter.needs_restart(ws))
 
 
@@ -709,8 +674,7 @@ def test_health_counter_restarts_after_repeated_failures(monkeypatch):
     running = FakeServer()
     running.is_running = True
     results = [
-        _check(counter, running, False, monkeypatch)
-        for _ in range(device_module.HEALTH_FAILURES_BEFORE_RESTART)
+        _check(counter, running, False, monkeypatch) for _ in range(device_module.HEALTH_FAILURES_BEFORE_RESTART)
     ]
     assert results == [False] * (len(results) - 1) + [True]
     assert counter.failures == 0
@@ -730,9 +694,7 @@ def test_health_counter_resets_on_success_and_new_instance(monkeypatch):
     assert counter.failures == 1
 
 
-def test_restart_returns_running_server_published_by_another_path(
-    fake_server, monkeypatch
-):
+def test_restart_returns_running_server_published_by_another_path(fake_server, monkeypatch):
     replace = AsyncMock()
     monkeypatch.setattr(device_module, "replace_web_server_locked", replace)
     seen = FakeServer()
@@ -774,9 +736,7 @@ def test_watchdog_connectivity_probe_times_out(fake_server, monkeypatch):
         [RemoteConfig(identifier="r1", name="Remote", address="192.0.2.1")],
     )
     monkeypatch.setattr(device_module, "SERVER_LOOP_TIMEOUT", 0.05)
-    monkeypatch.setattr(
-        device_module, "web_server_reachable", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(device_module, "web_server_reachable", AsyncMock(return_value=True))
     running = FakeServer()
     running.is_running = True
     device_module._web_server_instance = running
@@ -808,9 +768,7 @@ def test_ready_wait_fails_when_server_stops(fake_server, monkeypatch):
     monkeypatch.setattr(device_module, "web_server_reachable", reachable)
     stopped = FakeServer()
 
-    ready = asyncio.run(
-        device_module._wait_for_web_server_ready(stopped, max_wait=1, poll=0)
-    )
+    ready = asyncio.run(device_module._wait_for_web_server_ready(stopped, max_wait=1, poll=0))
     assert ready is False
     reachable.assert_not_awaited()
 
@@ -821,16 +779,15 @@ def test_ready_wait_succeeds_once_health_answers(fake_server, monkeypatch):
     running = FakeServer()
     running.is_running = True
 
-    ready = asyncio.run(
-        device_module._wait_for_web_server_ready(running, max_wait=5, poll=0)
-    )
+    ready = asyncio.run(device_module._wait_for_web_server_ready(running, max_wait=5, poll=0))
     assert ready is True
     assert reachable.await_count == 3
 
 
 def test_connect_during_disconnect_starts_new_task(fake_server, monkeypatch):
-    from device import IntegrationManagerDevice
     from ucapi_framework import PollingDevice
+
+    from device import IntegrationManagerDevice
 
     monkeypatch.setattr(PollingDevice, "disconnect", AsyncMock())
     calls = 0
@@ -842,9 +799,7 @@ def test_connect_during_disconnect_starts_new_task(fake_server, monkeypatch):
             await asyncio.Future()
         return True
 
-    monkeypatch.setattr(
-        IntegrationManagerDevice, "_connect_with_retry", connect_with_retry
-    )
+    monkeypatch.setattr(IntegrationManagerDevice, "_connect_with_retry", connect_with_retry)
 
     async def run():
         device = _new_device(monkeypatch, external=True)
@@ -881,9 +836,7 @@ def test_disconnect_reraises_its_own_cancel(fake_server, monkeypatch):
             await asyncio.Future()
         return True
 
-    monkeypatch.setattr(
-        IntegrationManagerDevice, "_connect_with_retry", connect_with_retry
-    )
+    monkeypatch.setattr(IntegrationManagerDevice, "_connect_with_retry", connect_with_retry)
 
     async def run():
         nonlocal started, cleanup
@@ -905,9 +858,7 @@ def test_disconnect_reraises_its_own_cancel(fake_server, monkeypatch):
     asyncio.run(run())
 
 
-def test_poll_skips_server_loop_work_while_health_failure_counted(
-    fake_server, monkeypatch
-):
+def test_poll_skips_server_loop_work_while_health_failure_counted(fake_server, monkeypatch):
     invalidate = Mock()
     monkeypatch.setattr(device_module, "invalidate_integration_status", invalidate)
     running = FakeServer()
@@ -929,9 +880,7 @@ def test_poll_skips_server_loop_work_while_health_failure_counted(
 
 
 def test_replace_logs_warning_when_old_stop_raises(fake_server, monkeypatch, caplog):
-    monkeypatch.setattr(
-        device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(device_module, "_wait_for_web_server_ready", AsyncMock(return_value=True))
     old = FakeServer()
     old.stop.side_effect = RuntimeError("boom")
     device_module._web_server_instance = old
@@ -943,10 +892,7 @@ def test_replace_logs_warning_when_old_stop_raises(fake_server, monkeypatch, cap
     new = asyncio.run(run())
     assert new is not None
     assert device_module._web_server_instance is new
-    assert any(
-        r.levelno == logging.WARNING and "Stop of old web server raised" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Stop of old web server raised" in r.message for r in caplog.records)
 
 
 def test_stop_logs_warning_when_stop_raises(fake_server, monkeypatch, caplog):
@@ -962,15 +908,10 @@ def test_stop_logs_warning_when_stop_raises(fake_server, monkeypatch, caplog):
     asyncio.run(run())
     assert device_module._web_server_instance is None
     assert device_module._web_server_wanted is False
-    assert any(
-        r.levelno == logging.WARNING and "Stop of web server raised" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Stop of web server raised" in r.message for r in caplog.records)
 
 
-def test_health_check_skips_restart_when_stopped_during_probe(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_skips_restart_when_stopped_during_probe(fake_server, owner_device, monkeypatch):
     running = FakeServer()
     running.is_running = True
     device_module._web_server_instance = running
@@ -995,9 +936,7 @@ def test_ready_wait_gives_up_after_max_wait(fake_server, monkeypatch):
     running = FakeServer()
     running.is_running = True
 
-    ready = asyncio.run(
-        device_module._wait_for_web_server_ready(running, max_wait=0.1, poll=0.01)
-    )
+    ready = asyncio.run(device_module._wait_for_web_server_ready(running, max_wait=0.1, poll=0.01))
     assert ready is False
     assert reachable.await_count > 0
 
@@ -1014,9 +953,7 @@ def test_remote_online_reads_caller_frame_only_at_debug(monkeypatch, caplog, lev
     assert getframe.call_count == (2 if level == logging.DEBUG else 0)
 
 
-@pytest.mark.parametrize(
-    "external,owner,wanted", [(True, True, True), (False, False, True), (False, True, False)]
-)
+@pytest.mark.parametrize("external,owner,wanted", [(True, True, True), (False, False, True), (False, True, False)])
 def test_health_check_does_nothing_and_resets_count_when_not_needed(
     fake_server, owner_device, monkeypatch, external, owner, wanted
 ):
@@ -1047,9 +984,7 @@ def test_connect_reraises_its_own_cancel(fake_server, monkeypatch):
     async def connect_with_retry(_self):
         await asyncio.Future()
 
-    monkeypatch.setattr(
-        IntegrationManagerDevice, "_connect_with_retry", connect_with_retry
-    )
+    monkeypatch.setattr(IntegrationManagerDevice, "_connect_with_retry", connect_with_retry)
 
     async def run():
         device = _new_device(monkeypatch, external=True)
@@ -1065,9 +1000,7 @@ def test_connect_reraises_its_own_cancel(fake_server, monkeypatch):
     asyncio.run(run())
 
 
-def test_health_check_resets_count_when_it_does_not_run(
-    fake_server, owner_device, monkeypatch
-):
+def test_health_check_resets_count_when_it_does_not_run(fake_server, owner_device, monkeypatch):
     from device import IntegrationManagerDevice
 
     running = FakeServer()
@@ -1077,9 +1010,7 @@ def test_health_check_resets_count_when_it_does_not_run(
     owner_device._health.failures = 1
     owner_device._is_docked = False
     monkeypatch.setattr(IntegrationManagerDevice, "identifier", "r1")
-    monkeypatch.setattr(
-        device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True))
-    )
+    monkeypatch.setattr(device_module.Settings, "load", Mock(return_value=Mock(shutdown_on_battery=True)))
 
     asyncio.run(owner_device._check_web_server_health())
     assert owner_device._health.failures == 0
@@ -1111,10 +1042,7 @@ def test_connectivity_recheck_failure_logs_warning(fake_server, monkeypatch, cap
     driver = object.__new__(driver_module.IntegrationManagerDriver)
 
     asyncio.run(driver._recheck_all_connectivity(delay=0))
-    assert any(
-        r.levelno == logging.WARNING and "Connectivity recheck failed" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Connectivity recheck failed" in r.message for r in caplog.records)
 
 
 def test_wait_timeout_raises_and_keeps_operation_running(server_loop):
@@ -1161,9 +1089,7 @@ def test_wait_timeout_caller_cancel_cancels_operation(server_loop):
             raise
 
     async def run():
-        call = asyncio.create_task(
-            server.run_on_server_loop(operation(), wait_timeout=60)
-        )
+        call = asyncio.create_task(server.run_on_server_loop(operation(), wait_timeout=60))
         await asyncio.to_thread(started.wait, 5)
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1183,9 +1109,7 @@ def test_wait_timeout_server_side_cancel_becomes_runtime_error(server_loop):
             started.set()
             await asyncio.Future()
 
-        call = asyncio.create_task(
-            server.run_on_server_loop(operation(), wait_timeout=60)
-        )
+        call = asyncio.create_task(server.run_on_server_loop(operation(), wait_timeout=60))
         await asyncio.to_thread(started.wait, 5)
 
         def cancel_all():
@@ -1321,10 +1245,7 @@ def test_scheduled_backup_timeout_marks_day_done(fake_server, monkeypatch, caplo
     assert call is not None
     assert call.kwargs["wait_timeout"] == device_module.SERVER_LOOP_BACKUP_TIMEOUT
     assert device._last_backup_date == "2026-01-01"
-    assert any(
-        r.levelno == logging.WARNING and "Scheduled backup not done" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Scheduled backup not done" in r.message for r in caplog.records)
 
 
 def test_integration_checks_use_check_timeout(fake_server, monkeypatch):
@@ -1349,10 +1270,7 @@ def test_integration_checks_use_check_timeout(fake_server, monkeypatch):
     calls = running.run_on_server_loop.await_args_list
     assert len(calls) == 6
     assert all(c.kwargs["label"] == log_id for c in calls)
-    assert all(
-        c.kwargs["wait_timeout"] == device_module.SERVER_LOOP_CHECK_TIMEOUT
-        for c in calls
-    )
+    assert all(c.kwargs["wait_timeout"] == device_module.SERVER_LOOP_CHECK_TIMEOUT for c in calls)
 
 
 def test_on_docked_runs_initial_checks_in_own_task(fake_server, monkeypatch):
@@ -1379,23 +1297,17 @@ def test_on_docked_runs_initial_checks_in_own_task(fake_server, monkeypatch):
 
 
 @pytest.mark.parametrize(("saved", "level"), [(0, logging.WARNING), (1, logging.INFO)])
-def test_scheduled_backup_logs_warning_when_nothing_saved(
-    monkeypatch, caplog, saved, level
-):
+def test_scheduled_backup_logs_warning_when_nothing_saved(monkeypatch, caplog, saved, level):
     integrations = [
         Mock(driver_id="d1", version="1.0", state="CONFIGURED"),
         Mock(driver_id="d2", version="1.0", state="CONFIGURED"),
     ]
     monkeypatch.setitem(ws._remote_clients, "r1", Mock())
     monkeypatch.setattr(ws, "load_registry", lambda: [{"id": "d1"}, {"id": "d2"}])
-    monkeypatch.setattr(
-        ws, "_get_installed_integrations", AsyncMock(return_value=integrations)
-    )
+    monkeypatch.setattr(ws, "_get_installed_integrations", AsyncMock(return_value=integrations))
     monkeypatch.setattr(ws, "backup_support_status", lambda _v, _r: (True, ""))
     results = iter([{"data": 1}] * saved + [None] * (2 - saved))
-    monkeypatch.setattr(
-        ws, "backup_integration", AsyncMock(side_effect=lambda *_a, **_k: next(results))
-    )
+    monkeypatch.setattr(ws, "backup_integration", AsyncMock(side_effect=lambda *_a, **_k: next(results)))
     server = object.__new__(ws.WebServer)
 
     with caplog.at_level(logging.INFO, logger=ws._LOG.name):
@@ -1440,9 +1352,7 @@ def test_wait_timeout_logs_late_outcome(server_loop, outcome, level, text):
 
         async def run():
             with pytest.raises(ws.ServerLoopWaitTimeout):
-                await server.run_on_server_loop(
-                    operation(), wait_timeout=0.05, label="r1"
-                )
+                await server.run_on_server_loop(operation(), wait_timeout=0.05, label="r1")
             release.set()
             if outcome == "cancel":
 

@@ -46,16 +46,11 @@ def test_status_404_is_reported_as_done(client):
     assert body["data"]["state"] == "DONE"
 
 
-@pytest.mark.parametrize(
-    "error", [HTTPError(500, "boom"), UnfurledError("unreachable")]
-)
+@pytest.mark.parametrize("error", [HTTPError(500, "boom"), UnfurledError("unreachable")])
 def test_status_failure_is_502_and_logged(client, caplog, error):
     client.system.get_update_status.side_effect = error
     with caplog.at_level(logging.WARNING, logger="web_server"):
         status, body = _call_status()
     assert status == 502
     assert body["error"]["code"] == "firmware_status_failed"
-    assert any(
-        r.levelno == logging.WARNING and "Firmware update status failed" in r.message
-        for r in caplog.records
-    )
+    assert any(r.levelno == logging.WARNING and "Firmware update status failed" in r.message for r in caplog.records)

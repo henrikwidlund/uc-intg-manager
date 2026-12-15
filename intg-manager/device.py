@@ -16,6 +16,10 @@ from datetime import datetime
 from typing import Any
 
 import aiohttp
+from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, PollingDevice
+from unfurled.api import CoreAPI
+from unfurled.helpers.exceptions import UnfurledError as RemoteAPIError
+
 from const import (
     LEGACY_WEB_SERVER_PORT,
     MANAGER_DATA_FILE,
@@ -28,9 +32,6 @@ from const import (
 )
 from integration_status import invalidate_integration_status
 from notification_manager import get_notification_manager as _get_nm
-from ucapi_framework import BaseConfigManager, BaseIntegrationDriver, PollingDevice
-from unfurled.api import CoreAPI
-from unfurled.helpers.exceptions import UnfurledError as RemoteAPIError
 from web_server import (
     ServerLoopWaitTimeout,
     WebServer,
@@ -79,9 +80,7 @@ async def _async_port_in_use(port: int, timeout: float = 0.5) -> bool:
     responsive while waiting for the connect attempt.
     """
     try:
-        _, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", port), timeout=timeout
-        )
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=timeout)
     except (OSError, asyncio.TimeoutError):
         return False
     writer.close()
@@ -103,9 +102,7 @@ async def web_server_reachable(port: int, timeout: float = 2.0) -> bool:
     the same port does not count as a healthy server.
     """
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=timeout)
-        ) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.get(f"http://127.0.0.1:{port}/health") as resp:
                 if resp.status != 200:
                     return False
@@ -115,9 +112,7 @@ async def web_server_reachable(port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-async def _wait_for_web_server_ready(
-    ws: WebServer, max_wait: float = 15.0, poll: float = 0.2
-) -> bool:
+async def _wait_for_web_server_ready(ws: WebServer, max_wait: float = 15.0, poll: float = 0.2) -> bool:
     """Return True once ws is running and answers on /health.
 
     WebServer.start() sets is_running before Hypercorn binds the port, so
@@ -166,16 +161,10 @@ async def replace_web_server_locked(old: WebServer | None) -> WebServer | None:
     # An old Hypercorn thread can still hold the port after stop() timed
     # out. A new WebServer would clear the module globals that thread uses.
     # On the Remote, the server also binds the legacy port.
-    ports = (
-        (WEB_SERVER_PORT,)
-        if is_external_mode()
-        else (WEB_SERVER_PORT, LEGACY_WEB_SERVER_PORT)
-    )
+    ports = (WEB_SERVER_PORT,) if is_external_mode() else (WEB_SERVER_PORT, LEGACY_WEB_SERVER_PORT)
     for port in ports:
         if not await _wait_for_port_free(port):
-            _LOG.error(
-                "Port %d is still in use - not starting a new web server", port
-            )
+            _LOG.error("Port %d is still in use - not starting a new web server", port)
             return None
 
     new = WebServer(remote_configs=_all_remote_configs)
@@ -384,10 +373,7 @@ class IntegrationManagerDevice(PollingDevice):
         The owner is simply the first remote in the configuration file.
         This avoids race conditions and complex election logic.
         """
-        return (
-            len(_all_remote_configs) > 0
-            and _all_remote_configs[0].identifier == self.identifier
-        )
+        return len(_all_remote_configs) > 0 and _all_remote_configs[0].identifier == self.identifier
 
     @property
     def log_id(self) -> str:
@@ -459,9 +445,7 @@ class IntegrationManagerDevice(PollingDevice):
             self._trigger_web_server_reload()
 
         except (json.JSONDecodeError, OSError) as e:
-            _LOG.error(
-                "[%s] Failed to ensure remote in manager.json: %s", self.log_id, e
-            )
+            _LOG.error("[%s] Failed to ensure remote in manager.json: %s", self.log_id, e)
 
     def _trigger_web_server_reload(self) -> None:
         """
@@ -496,9 +480,7 @@ class IntegrationManagerDevice(PollingDevice):
         """
         async with self._lifecycle_lock:
             if self._connection_task is None or self._connection_task.done():
-                self._connection_task = asyncio.create_task(
-                    self._connect_with_retry()
-                )
+                self._connection_task = asyncio.create_task(self._connect_with_retry())
             task = self._connection_task
         try:
             return await asyncio.shield(task)
@@ -518,9 +500,7 @@ class IntegrationManagerDevice(PollingDevice):
             if await super().connect():
                 self._start_health_task()
                 return True
-            _LOG.info(
-                "[%s] Connection failed; retrying in %s seconds", self.log_id, delay
-            )
+            _LOG.info("[%s] Connection failed; retrying in %s seconds", self.log_id, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, _CONNECTION_RETRY_MAX_DELAY)
 
@@ -543,9 +523,7 @@ class IntegrationManagerDevice(PollingDevice):
         Also resets the health failure count.
         """
         tasks = [
-            task
-            for task in (self._health_task, self._initial_checks_task)
-            if task is not None and not task.done()
+            task for task in (self._health_task, self._initial_checks_task) if task is not None and not task.done()
         ]
         self._health_task = None
         self._initial_checks_task = None
@@ -573,9 +551,7 @@ class IntegrationManagerDevice(PollingDevice):
             try:
                 await self._check_web_server_health()
             except Exception as e:
-                _LOG.error(
-                    "[%s] Health check error: %s", self.log_id, e, exc_info=True
-                )
+                _LOG.error("[%s] Health check error: %s", self.log_id, e, exc_info=True)
 
     async def _test_remote_connection(self) -> bool:
         """Return whether the Remote responds to its public version endpoint."""
@@ -588,10 +564,7 @@ class IntegrationManagerDevice(PollingDevice):
     async def _get_dock_state(self) -> bool:
         """Return whether the Remote is docked or wirelessly charging."""
         charger = await self._client.get_charger()
-        return bool(
-            charger.get("power_supply", False)
-            or charger.get("wireless_charging", False)
-        )
+        return bool(charger.get("power_supply", False) or charger.get("wireless_charging", False))
 
     async def establish_connection(self) -> None:
         """Establish connection to the remote (required by PollingDevice)."""
@@ -631,9 +604,7 @@ class IntegrationManagerDevice(PollingDevice):
                             )
                             await self._on_docked()
                         else:
-                            _LOG.info(
-                                "[%s] Remote is on battery at startup", self.log_id
-                            )
+                            _LOG.info("[%s] Remote is on battery at startup", self.log_id)
                             # Check if web server should run even on battery
                             if not Settings.load(self.identifier).shutdown_on_battery:
                                 _LOG.info(
@@ -844,19 +815,11 @@ class IntegrationManagerDevice(PollingDevice):
                 async with asyncio.timeout(SERVER_LOOP_TIMEOUT):
                     if self._is_owner():
                         # Owner handles ALL remotes — some (added via setup) have no polling device
-                        await web_server.run_on_server_loop(
-                            web_server.check_all_remote_connectivity()
-                        )
-                        await web_server.run_on_server_loop(
-                            web_server.check_all_error_states()
-                        )
+                        await web_server.run_on_server_loop(web_server.check_all_remote_connectivity())
+                        await web_server.run_on_server_loop(web_server.check_all_error_states())
                     else:
-                        await web_server.run_on_server_loop(
-                            web_server.check_connectivity(self.identifier)
-                        )
-                        await web_server.run_on_server_loop(
-                            web_server.check_error_states(self.identifier)
-                        )
+                        await web_server.run_on_server_loop(web_server.check_connectivity(self.identifier))
+                        await web_server.run_on_server_loop(web_server.check_error_states(self.identifier))
             else:
                 invalidate_integration_status(self.identifier)
 
@@ -886,17 +849,13 @@ class IntegrationManagerDevice(PollingDevice):
             async with _web_server_lock:
                 run_checks = await self._start_web_server()
         except Exception as e:
-            _LOG.error(
-                "[%s] Failed to start web server: %s", self.log_id, e, exc_info=True
-            )
+            _LOG.error("[%s] Failed to start web server: %s", self.log_id, e, exc_info=True)
             return
 
         # Runs in its own task without the lock: the checks can take a long
         # time and must not block connect or polling.
         if run_checks and not self._initial_checks_running:
-            self._initial_checks_task = asyncio.create_task(
-                self._run_initial_integration_checks()
-            )
+            self._initial_checks_task = asyncio.create_task(self._run_initial_integration_checks())
 
     async def _start_web_server(self) -> bool:
         """Start or reuse the web server. Caller holds _web_server_lock.
@@ -911,9 +870,7 @@ class IntegrationManagerDevice(PollingDevice):
             _LOG.info(
                 "[%s] Skipping web server start - not owner (owner is %s)",
                 self.log_id,
-                _all_remote_configs[0].identifier
-                if _all_remote_configs
-                else "unknown",
+                _all_remote_configs[0].identifier if _all_remote_configs else "unknown",
             )
             return False
 
@@ -928,9 +885,7 @@ class IntegrationManagerDevice(PollingDevice):
                 return True
             # Server already runs (for example after setup added a remote):
             # reload remote configs.
-            _LOG.info(
-                "[%s] Reloading web server with updated remote configs", self.log_id
-            )
+            _LOG.info("[%s] Reloading web server with updated remote configs", self.log_id)
             current.reload_remotes(_all_remote_configs)
             return False
 
@@ -975,9 +930,7 @@ class IntegrationManagerDevice(PollingDevice):
                 ws.check_system_messages()
             _LOG.info("[%s] Initial integration checks complete", self.log_id)
         except Exception as e:
-            _LOG.warning(
-                "[%s] Initial integration checks failed: %s", self.log_id, e
-            )
+            _LOG.warning("[%s] Initial integration checks failed: %s", self.log_id, e)
 
     async def _on_undocked(self) -> None:
         """Handle remote being undocked/unplugged - conditionally stop web server."""
@@ -1070,9 +1023,7 @@ class IntegrationManagerDevice(PollingDevice):
             available = update_info.get("available", [])
 
             if not available:
-                _LOG.debug(
-                    "[%s] System firmware is up to date (%s)", self.log_id, installed
-                )
+                _LOG.debug("[%s] System firmware is up to date (%s)", self.log_id, installed)
                 return
 
             latest = available[0]
@@ -1234,8 +1185,7 @@ class IntegrationManagerDevice(PollingDevice):
                 # second backup starts while this one runs.
                 self._last_backup_date = today
                 _LOG.warning(
-                    "[%s] Scheduled backup not done after %.0f s - it keeps "
-                    "running, no new backup for %s",
+                    "[%s] Scheduled backup not done after %.0f s - it keeps running, no new backup for %s",
                     self.log_id,
                     SERVER_LOOP_BACKUP_TIMEOUT,
                     today,

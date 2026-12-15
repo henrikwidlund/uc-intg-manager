@@ -226,6 +226,18 @@ services:
     restart: unless-stopped
 ```
 
+#### Upgrading existing containers
+
+Python dependencies are installed in `/opt/venv`. If an upgrade fails with `ModuleNotFoundError: No module named 'ucapi'`, check whether your container manager preserved an old `PATH` or custom startup command that selects the system Python. Recreate the container using the image's default environment and command, keeping the `/config` volume. Container recreation should preserve your stored configuration.
+
+For the affected 3.4.0 image, you can override the command in Compose to select the installed environment explicitly:
+
+```yaml
+command: ["/opt/venv/bin/python", "-u", "intg-manager/driver.py"]
+```
+
+New image builds use this interpreter explicitly and verify core dependency imports at build time. Remove any persisted custom command that still invokes a different interpreter.
+
 #### Environment Variables
 
 | Variable | Description | Default | Required |
@@ -332,9 +344,11 @@ uv run --locked python intg-manager/driver.py
 ```
 
 Use `uv run --locked` for development tools. Add runtime dependencies with
-`uv add LIBRARY` and development tools with `uv add --dev TOOL`; commit both
-`pyproject.toml` and `uv.lock`. Packaging tools belong in the `build` group
-(`uv add --group build TOOL`). Dependency declarations live only in `pyproject.toml`.
+`uv add LIBRARY`. Add tools with `uv add --group test TOOL`,
+`uv add --group lint TOOL`, `uv add --group typing TOOL`, or
+`uv add --group build TOOL`; commit both `pyproject.toml` and `uv.lock`.
+The `dev` group includes all four tool groups, following uc-intg-demo.
+Dependency declarations live only in `pyproject.toml`.
 
 The development container uses `docker compose -f dev/docker-compose.yml up --build`.
 Rebuild after dependency changes. Its Python environment lives at `/opt/venv`, so

@@ -17,7 +17,5 @@ def test_logger_names_cover_all_module_loggers():
         text = path.read_text(encoding="utf-8")
         if "logging.getLogger(__name__)" in text:
             expected.add(path.stem)
-        expected.update(
-            re.findall(r'^_LOG = logging\.getLogger\("(\w+)"\)', text, re.M)
-        )
+        expected.update(re.findall(r'^_LOG = logging\.getLogger\("(\w+)"\)', text, re.M))
     assert set(LOGGER_NAMES) == expected
