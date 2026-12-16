@@ -28,7 +28,6 @@ artifacts
 **/.env
 **/.env.*
 **/__pycache__
-.mypy_cache
 .coverage*
 htmlcov
 build
